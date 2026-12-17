@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using BetterGenshinImpact.Core.Simulator.Extensions;
@@ -87,31 +88,24 @@ internal sealed class ArlecchinoFightState
 }
 
 internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFightState state,
-    int collectPercent, int skillCdForQ)
+    int collectPercent, int skillCdForQ, ArlecchinoActionScript? searchScript = null,
+    ArlecchinoActionScript? normalScript = null)
 {
-    private const int ChargeMs = 450;
-    private static readonly (GIActions? First, GIActions? Second)[] SearchSteps =
-    [
-        (MoveForward, MoveRight), (MoveLeft, MoveForward), (null, null),
-        (MoveLeft, MoveBackward), (MoveBackward, null), (null, null),
-        (MoveBackward, MoveRight), (MoveForward, null), (null, null)
-    ];
-
+    private readonly List<GIActions> _held = new(5);
     private ArlecchinoReading? _search;
     private bool _saving;
     private bool _ended;
-    private bool _holdingInput;
 
     // 仅开场普攻允许在确认出战、尚未取得第一份稳定契量时操作。HUD 消失仍要松键。
     private bool CanHold(ArlecchinoReading frame) => frame.Bond.HasValue ||
         (state.Opening && state.OpeningNormalsRemaining > 0 && !frame.HudHidden && frame.ChangedAt == 0);
 
-    // 中断只退出当前单元，按键在调用栈逐层释放。战斗取消和 check 结束优先于红血。
+    // 中断只退出当前单元，按键由执行器统一释放。战斗取消和 check 结束优先于红血。
     private bool Interrupted()
     {
         if (_ended || game.Stopped || state.Returning) return true;
         var current = game.Read();
-        return (_holdingInput && !CanHold(current)) || (!_saving && CanRescue(current)) ||
+        return (_held.Count != 0 && !CanHold(current)) || (!_saving && CanRescue(current)) ||
                (_search is { } start && current.ChangedSince(start));
     }
 
@@ -130,35 +124,50 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
         return false;
     }
 
-    private bool Hold(GIActions key, Func<bool> action)
+    private bool Execute(ArlecchinoActionScript script)
     {
-        if (Interrupted() || !CanHold(game.Read())) return false;
-        var wasHolding = _holdingInput;
-        _holdingInput = true;
         try
         {
-            game.Input(key, KeyType.KeyDown);
-            return action();
+            foreach (var step in script.Steps)
+            {
+                if (step.WaitMs > 0)
+                {
+                    if (!Wait(step.WaitMs)) return false;
+                    continue;
+                }
+                if (step.Type == KeyType.KeyDown)
+                {
+                    if (Interrupted() || !CanHold(game.Read())) return false;
+                    _held.Add(step.Key);
+                }
+                else
+                {
+                    _held.Remove(step.Key);
+                }
+                game.Input(step.Key, step.Type);
+            }
+            return true;
         }
         finally
         {
-            _holdingInput = wasHolding;
-            game.Input(key, KeyType.KeyUp);
+            // 用户可以交叉松键。中断时仅逆序释放本单元仍按住的键，之后才允许 check、回点或施放技能。
+            while (_held.Count > 0)
+            {
+                var key = _held[^1];
+                _held.RemoveAt(_held.Count - 1);
+                game.Input(key, KeyType.KeyUp);
+            }
         }
     }
 
-    private bool TapAttack() => Hold(NormalAttack, () => Wait(10)) && Wait(300);
-    private bool Normal() => TapAttack() && Hold(MoveForward, () => Wait(130)) && Wait(50);
-    private bool Charge() => Hold(NormalAttack, () => Wait(ChargeMs));
+    private bool Normal() => Execute(normalScript ?? ArlecchinoActionScript.Normal);
+    private bool Charge() => Execute(ArlecchinoActionScript.Charge);
 
     private bool Check()
     {
         if (Interrupted()) return false;
         _ended = game.CheckFinished();
-        // 编队界面刚关闭时，等待读到战斗 HUD，避免把界面遮挡当成空契或 E 未释放。
-        var until = game.Now + 650;
-        while (!Interrupted() && game.Read().Bond == null && game.Now < until)
-            game.WaitForUpdate(30);
+        // 检查结束不追加等待。若 HUD 仍不可见，交由主循环继续读屏，不能把遮挡当成空契。
         return !Interrupted() && game.Read().Bond.HasValue;
     }
 
@@ -244,18 +253,7 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
         game.Fast = true;
         try
         {
-            foreach (var (first, second) in SearchSteps)
-            {
-                // 不在动作之间插入截图或额外的识别等待。
-                if (first is not { } key)
-                {
-                    if (!TapAttack()) break;
-                }
-                else if (!Hold(key, () => second is { } other ? Hold(other, Charge) : Charge()))
-                {
-                    break;
-                }
-            }
+            Execute(searchScript ?? ArlecchinoActionScript.Search);
         }
         finally
         {
@@ -269,8 +267,8 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
         if (result.Increases == start.Increases)
         {
             if (!Check()) return;
-            // 末次普攻的命中反馈可能在 check 期间到达。
-            if (!result.ChangedSince(start)) result = game.Read();
+            // 保留检查前和检查期间的变化，尤其是先消耗契量、随后才确认的增契。
+            result = game.Read();
         }
         if (result.ChangedSince(start))
         {
@@ -290,7 +288,7 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
         game.Fast = true;
         try
         {
-            if (!Charge() || !TapAttack() || !Check()) return;
+            if (!Charge() || !Execute(ArlecchinoActionScript.Tap) || !Check()) return;
             var result = game.Read();
             if (result.Increases != start.Increases) state.WeaponAt = result.IncreasedAt;
             // check 只能确认战斗仍在继续，零契或低契也要有契量变化才能确认命中。

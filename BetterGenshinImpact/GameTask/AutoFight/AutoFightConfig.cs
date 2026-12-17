@@ -71,6 +71,9 @@ public partial class AutoFightConfig : ObservableObject
     
     [ObservableProperty] private bool _arlecchinoAutoEnabled = false;
 
+    [ObservableProperty] private string _arlecchinoSearchScript = ArlecchinoActionScript.DefaultSearch;
+    [ObservableProperty] private string _arlecchinoNormalScript = ArlecchinoActionScript.DefaultNormal;
+
     // 保留旧版取样区域参数，避免将像素值误作生命之契百分比。
     [ObservableProperty] private int _qiKong = 0;
 

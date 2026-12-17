@@ -1,0 +1,92 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Text.RegularExpressions;
+using BetterGenshinImpact.Core.Simulator.Extensions;
+using static BetterGenshinImpact.Core.Simulator.Extensions.GIActions;
+using static BetterGenshinImpact.Core.Simulator.Extensions.KeyType;
+
+namespace BetterGenshinImpact.GameTask.AutoFight;
+
+// 单元只控制方向键、左键和等待。外层 TXT 和特化策略负责技能、命中判定与战斗检查。
+internal sealed class ArlecchinoActionScript
+{
+    public const string DefaultSearch = """
+        keydown(w),keydown(d),mousedown,wait(0.45),mouseup,keyup(d),keyup(w)
+        keydown(a),keydown(w),mousedown,wait(0.45),mouseup,keyup(w),keyup(a)
+        mousedown,wait(0.01),mouseup,wait(0.3)
+        keydown(a),keydown(s),mousedown,wait(0.45),mouseup,keyup(s),keyup(a)
+        keydown(s),mousedown,wait(0.45),mouseup,keyup(s)
+        mousedown,wait(0.01),mouseup,wait(0.3)
+        keydown(s),keydown(d),mousedown,wait(0.45),mouseup,keyup(d),keyup(s)
+        keydown(w),mousedown,wait(0.45),mouseup,keyup(w)
+        mousedown,wait(0.01),mouseup,wait(0.3)
+        """;
+    public const string DefaultNormal = "mousedown,wait(0.01),mouseup,wait(0.3),keydown(w),wait(0.13),keyup(w),wait(0.05)";
+
+    internal readonly record struct Step(GIActions Key, KeyType Type, int WaitMs = 0);
+    private readonly Step[] _steps;
+    public ReadOnlySpan<Step> Steps => _steps;
+
+    public static readonly ArlecchinoActionScript Search = new(DefaultSearch);
+    public static readonly ArlecchinoActionScript Normal = new(DefaultNormal);
+    public static readonly ArlecchinoActionScript Charge = new("mousedown,wait(0.45),mouseup");
+    public static readonly ArlecchinoActionScript Tap = new("mousedown,wait(0.01),mouseup,wait(0.3)");
+
+    // 每场开局解析一次。整段通过校验后才能执行，错误只影响当前单元。
+    public static ArlecchinoActionScript Parse(string? script, ArlecchinoActionScript fallback, Action<string> reportError)
+    {
+        if (string.IsNullOrWhiteSpace(script)) return fallback;
+        try { return new(script); }
+        catch (FormatException ex)
+        {
+            reportError(ex.Message);
+            return fallback;
+        }
+    }
+
+    private ArlecchinoActionScript(string script)
+    {
+        var steps = new List<Step>();
+        var held = new HashSet<GIActions>();
+        var attacked = false;
+        var waited = false;
+        foreach (var token in Regex.Split(script.ToLowerInvariant(), @"[\s,，;；]+"))
+        {
+            if (token.Length == 0) continue;
+            var command = Regex.Match(token, @"^([a-z]+)(?:\(([^()]*)\))?$");
+            var name = command.Groups[1].Value;
+            var arg = command.Groups[2].Value;
+            if (name == "wait")
+            {
+                if (!decimal.TryParse(arg, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var seconds) ||
+                    seconds < 0.001m || seconds > int.MaxValue / 1000m)
+                    throw new FormatException($"第 {steps.Count + 1} 个动作「{token}」的等待时间无效，请填写秒数");
+                var ms = (int)decimal.Round(seconds * 1000, MidpointRounding.AwayFromZero);
+                steps.Add(new(default, default, ms));
+                waited = true;
+                continue;
+            }
+
+            var key = name switch
+            {
+                "mousedown" or "mouseup" when arg is "" or "left" => NormalAttack,
+                "keydown" or "keyup" => arg switch
+                {
+                    "w" => MoveForward, "a" => MoveLeft, "s" => MoveBackward, "d" => MoveRight,
+                    _ => throw new FormatException($"第 {steps.Count + 1} 个动作「{token}」需要指定一个 WASD 方向键")
+                },
+                _ => throw new FormatException($"无法识别第 {steps.Count + 1} 个动作「{token}」")
+            };
+            var down = name is "keydown" or "mousedown";
+            if (down ? !held.Add(key) : !held.Remove(key))
+                throw new FormatException($"第 {steps.Count + 1} 个动作「{token}」与此前的按键状态不符");
+            if (key == NormalAttack && down) attacked = true;
+            steps.Add(new(key, down ? KeyDown : KeyUp));
+        }
+
+        if (held.Count != 0) throw new FormatException("请用 mouseup 或 keyup 松开所有按键");
+        if (!attacked || !waited) throw new FormatException("单元至少需要一次攻击和非零的动作时长");
+        _steps = steps.ToArray();
+    }
+}

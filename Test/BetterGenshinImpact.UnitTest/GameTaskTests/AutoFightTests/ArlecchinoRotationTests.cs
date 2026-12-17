@@ -17,8 +17,12 @@ public class ArlecchinoRotationTests
     private const long Start = 20000;
 
     // 每次等待推进到下一帧或动作截止时间。记录真实决策层发出的按键，不启动游戏或读系统时钟。
-    private sealed class Combat(bool freshFight = false) : IArlecchinoCombat
+    private sealed class Combat(bool freshFight = false, string? search = null, string? normal = null) : IArlecchinoCombat
     {
+        private readonly ArlecchinoActionScript? _search = search == null ? null :
+            ArlecchinoActionScript.Parse(search, ArlecchinoActionScript.Search, message => throw new Exception(message));
+        private readonly ArlecchinoActionScript? _normal = normal == null ? null :
+            ArlecchinoActionScript.Parse(normal, ArlecchinoActionScript.Normal, message => throw new Exception(message));
         private readonly SortedDictionary<long, Action> _events = new();
         private readonly HashSet<GIActions> _held = new();
         internal readonly List<(long At, GIActions Action, KeyType Type)> Inputs = new();
@@ -87,20 +91,165 @@ public class ArlecchinoRotationTests
         {
             Assert.Empty(_held);
             Checks++;
-            return OnCheck?.Invoke() ?? false;
+            var before = Inputs.Count;
+            var finished = OnCheck?.Invoke() ?? false;
+            Assert.Equal(before, Inputs.Count);
+            return finished;
         }
 
         internal void Run(int duration = 0, int collect = 60, int threshold = 5)
         {
             using var input = State.TryBeginCommand();
             Assert.NotNull(input);
-            try { new ArlecchinoRotation(this, State, collect, threshold).Run(duration); }
+            try { new ArlecchinoRotation(this, State, collect, threshold, _search, _normal).Run(duration); }
             finally
             {
                 Assert.Empty(_held);
                 Assert.False(Fast);
             }
         }
+    }
+
+    [Fact]
+    public void CustomOpeningUsesThreeNormalUnitsThenConsecutiveDirectionalChargesUntilHit()
+    {
+        var game = new Combat(freshFight: true,
+            normal: "MouseDown，wait(0.02),mouseup\nkeydown(a),wait(0.08),keyup(a)",
+            search: "keydown(s),mousedown,wait(0.22),mouseup,keyup(s)\n" +
+                    "keydown(W),keydown(D),mousedown,wait(0.59),mouseup,keyup(D),keyup(W)");
+        game.After(577, () => game.ChangeBond(25));
+        game.Run();
+        Assert.Equal(new[]
+        {
+            NormalAttack, MoveLeft, NormalAttack, MoveLeft, NormalAttack, MoveLeft,
+            MoveBackward, NormalAttack, MoveForward, MoveRight, NormalAttack, ElementalSkill
+        }, game.Pressed);
+        Assert.Equal(new long[] { 0, 20, 100, 120, 200, 220, 300, 300, 520, 520, 520, 577 },
+            game.Inputs.Where(i => i.Type != KeyType.KeyUp).Select(i => i.At - Start));
+        Assert.Equal(Start + 577, game.State.WeaponAt);
+        Assert.Equal(0, game.Checks);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CustomSearchReleasesEveryKeyBeforeCheckAndAwaitsItsResult(bool finished)
+    {
+        var game = new Combat(search: "keydown(s) keydown(d) mousedown wait(0.7) mouseup keyup(d) keyup(s) mousedown wait(0.01) mouseup");
+        game.State.Opening = true;
+        game.After(70, () => game.ChangeBond(-7));
+        game.OnCheck = () =>
+        {
+            Assert.Null(game.State.TryBeginCommand());
+            Assert.Equal(new[] { MoveBackward, MoveRight, NormalAttack }, game.Pressed);
+            Assert.Equal(3, game.Inputs.Count(i => i.Type == KeyType.KeyUp && i.At == Start + 70));
+            game.WaitForUpdate(300);
+            game.WaitForUpdate(150);
+            return finished;
+        };
+        game.Run();
+        Assert.Equal(1, game.Checks);
+        if (finished) Assert.Equal(3, game.Pressed.Length);
+        else Assert.Equal((Start + 520, ElementalSkill, KeyType.KeyPress), game.Inputs.Last());
+    }
+
+    [Fact]
+    public void LateIncreaseDuringPreCheckDelayReplacesEarlierDecreaseTime()
+    {
+        var game = new Combat();
+        game.State.Opening = true;
+        game.After(70, () => game.ChangeBond(-7));
+        game.After(220, () => game.ChangeBond(25));
+        game.OnCheck = () =>
+        {
+            game.WaitForUpdate(150);
+            game.WaitForUpdate(150);
+            return false;
+        };
+        game.Run();
+        Assert.Equal(Start + 220, game.State.WeaponAt);
+        Assert.Equal((Start + 370, ElementalSkill, KeyType.KeyPress), game.Inputs.Last());
+    }
+
+    [Fact]
+    public void RedBloodDuringCheckWaitsForResultBeforeBurst()
+    {
+        var game = new Combat();
+        game.State.Opening = true;
+        game.After(100, () => game.ChangeBond(-7));
+        game.After(200, () => game.Frame = game.Frame with { Red = true, QReady = true });
+        game.After(500, () => game.Stopped = true);
+        game.OnCheck = () =>
+        {
+            game.WaitForUpdate(100);
+            game.WaitForUpdate(200);
+            game.WaitForUpdate(50);
+            return false;
+        };
+        game.Run();
+        Assert.Single(game.Inputs.Where(i => i.Type == KeyType.KeyPress));
+        Assert.Equal((Start + 450, ElementalBurst, KeyType.KeyPress), game.Inputs.Last());
+    }
+
+    [Fact]
+    public void HiddenHudAfterCheckDoesNotAddAnExtraWaitOrCast()
+    {
+        var game = new Combat();
+        game.State.Opening = true;
+        game.After(100, () => game.ChangeBond(-7));
+        game.OnCheck = () =>
+        {
+            game.WaitForUpdate(300);
+            game.Frame = game.Frame with { Bond = null, HudHidden = true };
+            return false;
+        };
+        game.Run();
+        Assert.Equal(Start + 400, game.Now);
+        Assert.DoesNotContain(ElementalSkill, game.Pressed);
+    }
+
+    [Fact]
+    public void RedBloodInterruptsCustomNormalBeforeBurst()
+    {
+        var game = new Combat(normal: "keydown(a),mousedown,wait(0.6),mouseup,keyup(a),mousedown,wait(0.01),mouseup");
+        game.After(90, () => game.Frame = game.Frame with { Red = true, QReady = true });
+        game.After(120, () => game.Stopped = true);
+        game.Run(10000);
+        Assert.Equal(new[] { MoveLeft, NormalAttack, ElementalBurst }, game.Pressed);
+        Assert.Equal((Start + 90, ElementalBurst, KeyType.KeyPress), game.Inputs.Last());
+    }
+
+    [Theory]
+    [InlineData("attack")]
+    [InlineData("wd charge")]
+    [InlineData("charge(0.45)")]
+    [InlineData("mousedown,wait(0.1),mouseup,check")]
+    [InlineData("mousedown,wait(0.1),mouseup,e")]
+    [InlineData("mousedown,wait(0.1),mouseup,q")]
+    [InlineData("keydown(a),mousedown,wait(0.1),mouseup")]
+    [InlineData("mousedown,wait(0.1),mouseup,mouseup")]
+    [InlineData("keydown(x),mousedown,wait(0.1),mouseup,keyup(x)")]
+    [InlineData("wait(0.3)")]
+    [InlineData("mousedown mouseup")]
+    [InlineData("mousedown wait(-1) mouseup")]
+    public void InvalidUnitLogsOnceAndReplacesTheEntireScript(string script)
+    {
+        var errors = new List<string>();
+        var parsed = ArlecchinoActionScript.Parse(script, ArlecchinoActionScript.Normal, errors.Add);
+        Assert.False(string.IsNullOrWhiteSpace(Assert.Single(errors)));
+        Assert.Same(ArlecchinoActionScript.Normal, parsed);
+    }
+
+    [Fact]
+    public void BlankSearchUsesDefaultWithoutOverwritingCustomNormal()
+    {
+        var game = new Combat(search: "  \n", normal: "keydown(s),mousedown,wait(0.1),mouseup,keyup(s)");
+        game.State.Opening = true;
+        game.Run();
+        Assert.Equal(new[] { MoveForward, MoveRight, NormalAttack }, game.Pressed.Take(3));
+        game.Inputs.Clear();
+        game.Run();
+        Assert.Equal(new[] { MoveBackward, NormalAttack }, game.Pressed);
     }
 
     [Fact]

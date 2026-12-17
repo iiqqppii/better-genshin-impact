@@ -2597,6 +2597,21 @@ public class AutoFightTask : ISoloTask
         }
         
         _totolyFlag = true;
+        // 仆人特化内部、显式 TXT check 和指令结束检查都从这里进入。松键后统一等待，读屏任务继续采样。
+        if (arlecchinoCheck)
+        {
+            try { await Delay(300, ct); }
+            catch
+            {
+                _totolyFlag = false;
+                throw;
+            }
+            if (FightEndTotoly)
+            {
+                _totolyFlag = false;
+                return true;
+            }
+        }
 
         var doubleEndLogo = true;
         using var captureToRectArea = CaptureToRectArea();
@@ -2665,7 +2680,8 @@ public class AutoFightTask : ISoloTask
             return false;
         }
 
-        if (_finishDetectConfig.RotateFindEnemyEnabled && !_taskParam.FinishDetectConfig.EndModel)await Delay(delayTime, _ct);
+        if (!arlecchinoCheck && _finishDetectConfig.RotateFindEnemyEnabled && !_taskParam.FinishDetectConfig.EndModel)
+            await Delay(delayTime, _ct);
         
         // Logger.LogInformation("打开编队界面检查战斗是否结束{detectDelayTime} {delayTime}",detectDelayTime,delayTime);
 

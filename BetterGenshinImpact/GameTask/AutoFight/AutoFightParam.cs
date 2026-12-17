@@ -98,6 +98,8 @@ public class AutoFightParam : BaseTaskParam
     public bool ArlecchinoBurstLowHpGateEnabled { get; set; } = false;
     public bool EmilieTxtSkillOnceEnabled { get; set; }
     public bool ArlecchinoAutoEnabled { get; set; } = false;
+    public string ArlecchinoSearchScript { get; set; } = ArlecchinoActionScript.DefaultSearch;
+    public string ArlecchinoNormalScript { get; set; } = ArlecchinoActionScript.DefaultNormal;
     public double ChascaBulletThreshold { get; set; } = 0.8;
     public int ChascaSequenceSlotCount { get; set; } = 2;
     public int QiKong { get; set; } = 0;
@@ -191,6 +193,8 @@ public class AutoFightParam : BaseTaskParam
         ArlecchinoBurstLowHpGateEnabled = autoFightConfig.ArlecchinoBurstLowHpGateEnabled;
         EmilieTxtSkillOnceEnabled = autoFightConfig.EmilieTxtSkillOnceEnabled;
         ArlecchinoAutoEnabled = autoFightConfig.ArlecchinoAutoEnabled;
+        ArlecchinoSearchScript = autoFightConfig.ArlecchinoSearchScript;
+        ArlecchinoNormalScript = autoFightConfig.ArlecchinoNormalScript;
         ChascaBulletThreshold = autoFightConfig.ChascaBulletThreshold;
         ChascaSequenceSlotCount = autoFightConfig.ChascaSequenceSlotCount;
         QiKong = autoFightConfig.QiKong;

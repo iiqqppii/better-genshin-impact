@@ -821,6 +821,8 @@ public class Avatar
 
     private ArlecchinoFightState _arlecchinoState = new();
     private ArlecchinoMonitor? _arlecchinoMonitor;
+    private ArlecchinoActionScript? _searchScript;
+    private ArlecchinoActionScript? _normalScript;
     private int _collectPercent;
     private int _skillCdForQ;
 
@@ -829,6 +831,10 @@ public class Avatar
         _arlecchinoState = new() { WeaponAt = _arlecchinoState.WeaponAt };
         _collectPercent = param.ArlecchinoCollectPercent;
         _skillCdForQ = param.SkillCdForQ;
+        _searchScript = ArlecchinoActionScript.Parse(param.ArlecchinoSearchScript, ArlecchinoActionScript.Search,
+            error => Logger.LogWarning("仆人特化索敌单元脚本错误，使用默认索敌动作。{Error}", error));
+        _normalScript = ArlecchinoActionScript.Parse(param.ArlecchinoNormalScript, ArlecchinoActionScript.Normal,
+            error => Logger.LogWarning("仆人特化普攻单元脚本错误，使用默认普攻动作。{Error}", error));
         _arlecchinoMonitor = new ArlecchinoMonitor(this, check);
         return _arlecchinoState;
     }
@@ -849,7 +855,7 @@ public class Avatar
             ThrowWhenDefeated(region, Ct);
             if (!monitor.ConfirmActive(region)) return;
         }
-        new ArlecchinoRotation(monitor, _arlecchinoState, _collectPercent, _skillCdForQ).Run(ms);
+        new ArlecchinoRotation(monitor, _arlecchinoState, _collectPercent, _skillCdForQ, _searchScript, _normalScript).Run(ms);
     }
 
     public bool IsQi(ImageRegion ra) => ArlecchinoBondDetector.HasBond(ra.SrcMat, QiKong);

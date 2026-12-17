@@ -19,6 +19,7 @@
     <Compile Include="../../BetterGenshinImpact/Core/Simulator/Extensions/Enums.cs" Link="Production/Enums.cs" />
     <Compile Include="../../BetterGenshinImpact/GameTask/AutoFight/Model/SkillCdState.cs" Link="Production/SkillCdState.cs" />
     <Compile Include="../../BetterGenshinImpact/GameTask/AutoFight/ArlecchinoRotation.cs" Link="Production/ArlecchinoRotation.cs" />
+    <Compile Include="../../BetterGenshinImpact/GameTask/AutoFight/ArlecchinoActionScript.cs" Link="Production/ArlecchinoActionScript.cs" />
     <Compile Include="../../BetterGenshinImpact/GameTask/AutoFight/ArlecchinoBondTracker.cs" Link="Production/ArlecchinoBondTracker.cs" />
     <Compile Include="GameTaskTests/AutoFightTests/ArlecchinoBondDetectorTests.cs" />
     <Compile Include="GameTaskTests/AutoFightTests/ArlecchinoBondTrackerTests.cs" />
