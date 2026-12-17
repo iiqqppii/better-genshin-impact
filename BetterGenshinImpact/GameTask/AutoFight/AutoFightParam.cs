@@ -101,6 +101,8 @@ public class AutoFightParam : BaseTaskParam
     public double ChascaBulletThreshold { get; set; } = 0.8;
     public int ChascaSequenceSlotCount { get; set; } = 2;
     public int QiKong { get; set; } = 0;
+    public int ArlecchinoCollectPercent { get; set; } = 60;
+    public int SkillCdForQ { get; set; } = 5;
     public string KazuhaPartyName;
     public string OnlyPickEliteDropsMode = "";
     public string GuardianAvatar { get; set; } = string.Empty;
@@ -192,6 +194,8 @@ public class AutoFightParam : BaseTaskParam
         ChascaBulletThreshold = autoFightConfig.ChascaBulletThreshold;
         ChascaSequenceSlotCount = autoFightConfig.ChascaSequenceSlotCount;
         QiKong = autoFightConfig.QiKong;
+        ArlecchinoCollectPercent = System.Math.Clamp(autoFightConfig.ArlecchinoCollectPercent, 1, 200);
+        SkillCdForQ = System.Math.Max(0, autoFightConfig.SkillCdForQ);
 
         FinishDetectConfig.FastCheckEnabled = autoFightConfig.FinishDetectConfig.FastCheckEnabled;
         FinishDetectConfig.FastCheckParams = autoFightConfig.FinishDetectConfig.FastCheckParams;

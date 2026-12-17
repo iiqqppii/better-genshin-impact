@@ -2379,43 +2379,44 @@
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
                                 </Grid.RowDefinitions>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <ui:TextBlock Grid.Row="0"
-                                              Grid.Column="0"
-                                              FontTypography="Body"
-                                              Text="阿蕾奇诺普攻自动EQ,参数0~220,对应判断契空的20%~90%"
-                                              TextWrapping="Wrap" />
-                                <ui:TextBlock Grid.Row="1"
-                                              Grid.Column="0"
-                                              Foreground="{ui:ThemeResource TextFillColorTertiaryBrush}"
-                                              Text="开启后阿蕾奇诺的策略只需要attack(10)就可以普攻/没契/红血就自动识别EQ；右侧CD框：契空放Q时E技能CD值大于这个值才放（红血不受限制）"
-                                              TextWrapping="Wrap" />
-                                
-                                <ui:TextBox Grid.Row="0"
-                                            Grid.RowSpan="2"
-                                            Grid.Column="1"
-                                            Margin="0,0,10,0"
-                                            IsEnabled="{Binding PathingConfig.AutoFightConfig.ArlecchinoAutoEnabled, Mode=TwoWay}"
-                                            Text="{Binding PathingConfig.AutoFightConfig.QiKong, Mode=TwoWay}" />
-                                
-                                <ui:TextBox Grid.Row="0"
-                                            Grid.RowSpan="2"
-                                            Grid.Column="2"
-                                            Margin="0,0,10,0"
-                                            IsEnabled="{Binding PathingConfig.AutoFightConfig.ArlecchinoAutoEnabled, Mode=TwoWay}"
-                                            Text="{Binding PathingConfig.AutoFightConfig.SkillCdForQ, Mode=TwoWay}" />
-                                
-                                <ui:ToggleSwitch Grid.Row="0"
-                                                 Grid.RowSpan="2"
-                                                 Grid.Column="3"
+                                <StackPanel Margin="0,0,12,0">
+                                    <ui:TextBlock FontTypography="Body"
+                                                  Text="{i18n:T 阿蕾奇诺普攻自动 EQ（二命及以上）}"
+                                                  TextWrapping="Wrap" />
+                                    <ui:TextBlock Foreground="{ui:ThemeResource TextFillColorTertiaryBrush}"
+                                                  Text="{i18n:T 使用 attack(10) 自动索敌、收契和红血保命。低契自动放 Q 不受“红血才放Q”开关限制。}"
+                                                  TextWrapping="Wrap" />
+                                </StackPanel>
+                                <ui:ToggleSwitch Grid.Column="1"
+                                                 HorizontalAlignment="Right"
                                                  Margin="0,0,12,0"
                                                  IsChecked="{Binding PathingConfig.AutoFightConfig.ArlecchinoAutoEnabled, Mode=TwoWay}" />
+                                <ui:TextBlock Grid.Row="1" VerticalAlignment="Center"
+                                              Text="{i18n:T 放 E 后，生命之契低于此值时重击收契（1～200%）}"
+                                              TextWrapping="Wrap" />
+                                <ui:NumberBox Grid.Row="1" Grid.Column="1"
+                                              Width="120" Margin="12,8,12,0"
+                                              Minimum="1" Maximum="200" MaxDecimalPlaces="0"
+                                              ClearButtonEnabled="False" SpinButtonPlacementMode="Compact"
+                                              ValidationMode="InvalidInputOverwritten"
+                                              IsEnabled="{Binding PathingConfig.AutoFightConfig.ArlecchinoAutoEnabled}"
+                                              Value="{Binding PathingConfig.AutoFightConfig.ArlecchinoCollectPercent, Mode=TwoWay}" />
+                                <ui:TextBlock Grid.Row="2" VerticalAlignment="Center"
+                                              Text="{i18n:T 生命之契不超过 30% 时，E 剩余冷却大于此值才放 Q（秒）}"
+                                              TextWrapping="Wrap" />
+                                <ui:NumberBox Grid.Row="2" Grid.Column="1"
+                                              Width="120" Margin="12,8,12,0"
+                                              Minimum="0" MaxDecimalPlaces="0"
+                                              ClearButtonEnabled="False" SpinButtonPlacementMode="Compact"
+                                              ValidationMode="InvalidInputOverwritten"
+                                              IsEnabled="{Binding PathingConfig.AutoFightConfig.ArlecchinoAutoEnabled}"
+                                              Value="{Binding PathingConfig.AutoFightConfig.SkillCdForQ, Mode=TwoWay}" />
                             </Grid>
                             
                             <Grid Margin="0,12,0,0">

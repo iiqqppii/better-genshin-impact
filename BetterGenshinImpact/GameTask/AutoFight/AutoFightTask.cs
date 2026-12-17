@@ -634,7 +634,6 @@ public class AutoFightTask : ISoloTask
         var emilieTxtSkillOnceEnabled = _taskParam.EmilieTxtSkillOnceEnabled;
         var emilieTxtSkillFirstCheckPending = true;
         var emilieTxtSkillConfirmed = false;
-        var arlecchinoOpeningSkillPending = _taskParam.ArlecchinoAutoEnabled;
 
         if (isMultiplayerHoeing)
         {
@@ -671,7 +670,6 @@ public class AutoFightTask : ISoloTask
                             combatScenes.GetAvatars().Select(a => a.Name).ToList();
                         combatCommands = BuildSyntheticEqaCommands(avatarNamesForFallback);
                         emilieTxtSkillOnceEnabled = false;
-                        arlecchinoOpeningSkillPending = false;
                         matchedScriptCount = 1; // 防 A3 误触
                     }
                     else
@@ -738,7 +736,6 @@ public class AutoFightTask : ISoloTask
                     string.Join(",", avatarsForFallback));
                 combatCommands = BuildSyntheticEqaCommands(avatarsForFallback);
                 emilieTxtSkillOnceEnabled = false;
-                arlecchinoOpeningSkillPending = false;
                 commandAvatarNames = avatarsForFallback;
             }
             else
@@ -795,6 +792,21 @@ public class AutoFightTask : ISoloTask
         
         var delayTime = _finishDetectConfig.DelayTime;
         var detectDelayTime = (_taskParam.FinishDetectConfig.EndModel&& _taskParam.FinishDetectConfig.RotateFindEnemyEnabled) || _taskParam.FinishDetectConfig.PaimonEndModel ? _finishDetectConfig.FastCheckDelay : _finishDetectConfig.DetectDelayTime;
+
+        var arlecchino = _taskParam.ArlecchinoAutoEnabled ? combatScenes.SelectAvatar("阿蕾奇诺") : null;
+        arlecchino?.BeginArlecchino(_taskParam, () =>
+        {
+            if (FightEndTotoly || cts2.IsCancellationRequested) return true;
+            if (!_taskParam.FightFinishDetectEnabled) return false;
+            // 等待 check 的真实结果，避免异步旋转寻敌与仆人的方向键互相覆盖。
+            if (CheckFightFinish(0, detectDelayTime, cts2.Token, arlecchino, arlecchinoCheck: true)
+                .GetAwaiter().GetResult())
+            {
+                fightEndFlag = true;
+                FightEndTotoly = true;
+            }
+            return FightEndTotoly;
+        });
 
         Avatar? guardianAvatar = null;
         if (!string.IsNullOrWhiteSpace(_taskParam.GuardianAvatar))
@@ -1429,12 +1441,16 @@ public class AutoFightTask : ISoloTask
                         if (fightEndFlag)break;
                         
                         var avatar = combatScenes.SelectAvatar(command.Name);
+                        // 仆人特化自己负责索敌与 check，禁用同一命令的并行旋转/移动。
+                        var autoArlecchino = arlecchino != null && avatar == arlecchino;
+                        var arlecchinoAction = autoArlecchino &&
+                            (command.Method == Method.Attack || command.Method == Method.Skill);
                         
                         #endregion
                         
                         #region 初始寻敌处理
 
-                        if ( _finishDetectConfig.RotateFindEnemyEnabled && i == 0 && _taskParam.IsFirstCheck)
+                        if (!autoArlecchino && _finishDetectConfig.RotateFindEnemyEnabled && i == 0 && _taskParam.IsFirstCheck)
                         {
                             try
                             {
@@ -1461,9 +1477,9 @@ public class AutoFightTask : ISoloTask
                             continue;
                         }
 
-                        if (_taskParam.AutoCombatEq)
+                        if (_taskParam.AutoCombatEq && !arlecchinoAction)
                         {
-                            if (_taskParam.FinishDetectConfig.RotationMode &&
+                            if (!autoArlecchino && _taskParam.FinishDetectConfig.RotationMode &&
                                 _taskParam.FinishDetectConfig.RotateFindEnemyEnabled &&
                                 CheckFightFinish(0, detectDelayTime, cts2.Token).Result)
                             {
@@ -1471,7 +1487,7 @@ public class AutoFightTask : ISoloTask
                                 fightEndFlag = true;
                                 break;
                             }
-                            avatar?.TrySwitch(15);
+                            avatar.TrySwitch(15);
                         }
                         #region 每个命令的跳过战斗判定
 
@@ -1531,7 +1547,7 @@ public class AutoFightTask : ISoloTask
                         #region Q前寻敌处理
                         if (_finishDetectConfig.RotateFindEnemyEnabled && _taskParam.CheckBeforeBurst && (command.Method == Method.Burst || command.Args.Contains("q") || command.Args.Contains("Q")))
                         {
-                            if (_taskParam.FinishDetectConfig.RotationMode &&
+                            if (!autoArlecchino && _taskParam.FinishDetectConfig.RotationMode &&
                                 _taskParam.FinishDetectConfig.RotateFindEnemyEnabled)
                             {
                                 Task.Run(() =>
@@ -1561,7 +1577,7 @@ public class AutoFightTask : ISoloTask
                             }
                             else
                             {
-                                fightEndFlag = await CheckFightFinish(delayTime, detectDelayTime,cts2.Token,avatar);
+                                fightEndFlag = await CheckFightFinish(delayTime, detectDelayTime, cts2.Token, avatar, autoArlecchino);
                             }
                         }
                         #endregion
@@ -1571,28 +1587,36 @@ public class AutoFightTask : ISoloTask
                             continue; 
                         }
                         
-                        Task.Run(() =>
+                        if (!autoArlecchino && _taskParam.FinishDetectConfig.RotationMode &&
+                            _taskParam.FinishDetectConfig.RotateFindEnemyEnabled)
                         {
-                            try
+                            _ = Task.Run(() =>
                             {
-                                if (_taskParam.FinishDetectConfig.RotationMode &&
-                                    _taskParam.FinishDetectConfig.RotateFindEnemyEnabled &&
-                                    CheckFightFinish(0, detectDelayTime, cts2.Token, avatar).Result||FightEndTotoly)
+                                try
                                 {
-                                    FightEndTotoly = true;
-                                    fightEndFlag = true;
+                                    if (CheckFightFinish(0, detectDelayTime, cts2.Token, avatar).Result || FightEndTotoly)
+                                    {
+                                        FightEndTotoly = true;
+                                        fightEndFlag = true;
+                                    }
                                 }
-                            }
-                            catch (Exception ex)
-                            {
-                                Logger.LogWarning(ex, "异步战斗结束检测异常");
-                            }
-                        });
+                                catch (Exception ex)
+                                {
+                                    Logger.LogWarning(ex, "异步战斗结束检测异常");
+                                }
+                            });
+                        }
                         
                         //如果当前角色是玛薇卡，检测是否为摩托状态，如果是摩托状态且动作不是重击，则等待摩托状态结束，摩托状态结束后继续执行动作
                         //（玛薇卡战斗域特化 → AvatarCombatSpecialization：Task.Run/锁/检测一并收拢）
                         AvatarCombatSpecialization.CheckMotorcycleStateInBackground(avatar, command.Args, _taskParam.MavuikaMotorcycleCheckEnabled);
-                        if (emilieTxtSkillOnceEnabled && avatar.Name == "艾梅莉埃" && command.Method == Method.Skill)
+                        if (arlecchinoAction)
+                        {
+                            // TXT 已明确指定仆人。直接使用队伍中的角色，避免沿用前一份脚本的“当前角色”。
+                            if (!avatar.TrySwitch(15)) continue;
+                            command.Execute(avatar);
+                        }
+                        else if (emilieTxtSkillOnceEnabled && avatar.Name == "艾梅莉埃" && command.Method == Method.Skill)
                         {
                             if (!emilieTxtSkillConfirmed && command.ResolveAvatar(combatScenes, lastCommand) is { } emilie &&
                                 emilie.TryUseEmilieTxtSkill(command.Args?.Contains("hold") == true, ref emilieTxtSkillFirstCheckPending))
@@ -1601,16 +1625,11 @@ public class AutoFightTask : ISoloTask
                                 Logger.LogInformation("艾梅莉埃战技已计入本场，后续 TXT 策略跳过她的 E 命令");
                             }
                         }
-                        else if (arlecchinoOpeningSkillPending && avatar.Name == "阿蕾奇诺" &&
-                                 command.Method == Method.Skill && command.ResolveAvatar(combatScenes, lastCommand) is { } arlecchino)
-                        {
-                            arlecchinoOpeningSkillPending = false;
-                            command.Execute(arlecchino, arlecchinoOpeningSkill: true);
-                        }
                         else
                         {
                             command.Execute(combatScenes, lastCommand);
                         }
+                        if (autoArlecchino && FightEndTotoly) break;
                         //统计战斗人次
                         if (i == combatCommands.Count - 1 || command.Name != combatCommands[i + 1].Name)
                         {
@@ -1620,8 +1639,8 @@ public class AutoFightTask : ISoloTask
                         #region check动作触发战斗结束检测
                         if (command.Method == Method.Check && _taskParam.FightFinishDetectEnabled)
                         {
-                            if ((_taskParam.FinishDetectConfig.RotationMode &&
-                             _taskParam.FinishDetectConfig.RotateFindEnemyEnabled) || _taskParam.FinishDetectConfig.PaimonEndModel)
+                            if (!autoArlecchino && ((_taskParam.FinishDetectConfig.RotationMode &&
+                             _taskParam.FinishDetectConfig.RotateFindEnemyEnabled) || _taskParam.FinishDetectConfig.PaimonEndModel))
                             {
                                 Task.Run(() =>
                                 {
@@ -1650,7 +1669,7 @@ public class AutoFightTask : ISoloTask
                             }
                             else
                             {
-                                fightEndFlag = await CheckFightFinish(delayTime, detectDelayTime,cts2.Token,avatar);
+                                fightEndFlag = await CheckFightFinish(delayTime, detectDelayTime, cts2.Token, avatar, autoArlecchino);
                             }
                         }
                         #endregion
@@ -1681,7 +1700,7 @@ public class AutoFightTask : ISoloTask
                                 }
 
                                 
-                                if (_taskParam.FinishDetectConfig.RotationMode &&
+                                if (!autoArlecchino && _taskParam.FinishDetectConfig.RotationMode &&
                                     _taskParam.FinishDetectConfig.RotateFindEnemyEnabled)
                                 {
                                     Task.Run(() =>
@@ -1711,7 +1730,7 @@ public class AutoFightTask : ISoloTask
                                 }
                                 else
                                 {
-                                    fightEndFlag = await CheckFightFinish(delayTime, detectDelayTime,cts2.Token,avatar);
+                                    fightEndFlag = await CheckFightFinish(delayTime, detectDelayTime, cts2.Token, avatar, autoArlecchino);
                                 }
                                 
                             }
@@ -1768,6 +1787,7 @@ public class AutoFightTask : ISoloTask
         }
         finally
         {
+        arlecchino?.EndArlecchino();
         StopSharedFightEndCoordination(__quorumCoordinator, __onAllFightDone);
         if (!fightCompleted)
         {
@@ -2524,7 +2544,7 @@ public class AutoFightTask : ISoloTask
         }, recoveryCts.Token);
     }
 
-    public async Task<bool> CheckFightFinish(int delayTime = 1500, int detectDelayTime = 450,CancellationToken ct = default,Avatar? avatar = null)
+    public async Task<bool> CheckFightFinish(int delayTime = 1500, int detectDelayTime = 450,CancellationToken ct = default,Avatar? avatar = null, bool arlecchinoCheck = false)
     {
         if (_totolyFlag || _fightDurationExceeded)
         {
@@ -2564,6 +2584,8 @@ public class AutoFightTask : ISoloTask
         var paiMon = (Math.Abs(pixelValue[0] - 143) <= 10 &&
                       Math.Abs(pixelValue[1] - 196) <= 10 &&
                       Math.Abs(pixelValue[2] - 233) <= 10);
+        if (arlecchinoCheck && !paiMon)
+            paiMon = ArlecchinoMonitor.HudVisible(captureToRectArea);
         if (!paiMon)
         {
             _totolyFlag = false;
@@ -2575,7 +2597,7 @@ public class AutoFightTask : ISoloTask
         //     _totolyFlag = false;
         //     return false;
         // }
-        if (_finishDetectConfig.RotateFindEnemyEnabled)
+        if (!arlecchinoCheck && _finishDetectConfig.RotateFindEnemyEnabled)
         {
             bool? result = null;
             try
@@ -2632,11 +2654,11 @@ public class AutoFightTask : ISoloTask
             if (i == 1)
             {
                 using var captureToRectArea2 = CaptureToRectArea();
-                var pixelValue22 = captureToRectArea.SrcMat.At<Vec3b>(32, 67); 
+                var pixelValue22 = captureToRectArea2.SrcMat.At<Vec3b>(32, 67);
                 var paiMon22 = (Math.Abs(pixelValue22[0] - 143) <= 10 &&
                               Math.Abs(pixelValue22[1] - 196) <= 10 &&
                               Math.Abs(pixelValue22[2] - 233) <= 10);
-                if (!paiMon22)
+                if (!paiMon22 && !(arlecchinoCheck && ArlecchinoMonitor.HudVisible(captureToRectArea2)))
                 {
                     _totolyEndCount = 0;
                     _totolyFlag = false;
@@ -2657,14 +2679,16 @@ public class AutoFightTask : ISoloTask
                 _taskParam.FinishDetectConfig.PaimonEndModel)
             {
                 pixelValue2 = ra.SrcMat.At<Vec3b>(32, 67); //派蒙
-                paiMon2 = (Math.Abs(pixelValue2[0] - 143) <= 10 &&
+                paiMon2 = arlecchinoCheck ? ArlecchinoMonitor.HudVisible(ra) : (Math.Abs(pixelValue2[0] - 143) <= 10 &&
                            Math.Abs(pixelValue2[1] - 196) <= 10 &&
                            Math.Abs(pixelValue2[2] - 233) <= 10);
             }
             else
             {
-                pixelValue2 = ra.SrcMat.At<Vec3b>(50, 790); //进度条颜色
-                var whiteTile = ra.SrcMat.At<Vec3b>(50, 768); //白块
+                var scale = arlecchinoCheck ? Math.Min(ra.Width / 1920d, ra.Height / 1080d) : 1;
+                var center = arlecchinoCheck ? ra.Width / 2 : 960;
+                pixelValue2 = ra.SrcMat.At<Vec3b>((int)(50 * scale), center - (int)(170 * scale)); //进度条颜色
+                var whiteTile = ra.SrcMat.At<Vec3b>((int)(50 * scale), center - (int)(192 * scale)); //白块
                 paiMon2 = !(IsWhite(whiteTile.Item2, whiteTile.Item1, whiteTile.Item0) &&
                             IsYellow(pixelValue2.Item2, pixelValue2.Item1,
                                 pixelValue2.Item0));
@@ -2719,6 +2743,7 @@ public class AutoFightTask : ISoloTask
                 {
                     TaskControl.Logger.LogInformation("识别到确认界面，可能是误判，继续战斗");
                     _totolyEndCount = 0;
+                    _totolyFlag = false;
                     return false;
                 }
                 
@@ -2747,7 +2772,7 @@ public class AutoFightTask : ISoloTask
                         ? "快速模式"
                         : "默认模式");
 
-            if (_finishDetectConfig.RotateFindEnemyEnabled && _taskParam.RotaryFactor != 1)
+            if (!arlecchinoCheck && _finishDetectConfig.RotateFindEnemyEnabled && _taskParam.RotaryFactor != 1)
             {
                 try
                 {

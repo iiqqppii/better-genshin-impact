@@ -5,18 +5,95 @@ namespace BetterGenshinImpact.GameTask.AutoFight;
 
 internal static class ArlecchinoBondDetector
 {
-    // 保留既有取色与参数方向：QiKong 越大，越靠血条左侧取样，要求的契量越高。
-    private static readonly Scalar LowerRgb = new(252, 120, 120);
-    private static readonly Scalar UpperRgb = new(255, 160, 160);
+    private static readonly Scalar LowerBgr = new(120, 120, 252, 0);
+    private static readonly Scalar UpperBgr = new(160, 160, 255, 255);
 
+    // 与 CombatHealthDetector 的红血小区域取色相同，按底边中心缩放，兼容低于 1080p 的截图。
+    internal static bool IsRedBlood(Mat image)
+    {
+        var scale = Math.Min(image.Width / 1920d, image.Height / 1080d);
+        var size = Math.Max(1, (int)Math.Round(3 * scale));
+        var x = image.Width / 2 - (int)Math.Round(152 * scale);
+        var y = image.Height - (int)Math.Round(71 * scale);
+        if (x < 0 || y < 0 || x + size > image.Width || y + size > image.Height) return false;
+        using var crop = new Mat(image, new Rect(x, y, size, size));
+        using var mask = new Mat();
+        Cv2.InRange(crop, new Scalar(89, 90, 255, 0), new Scalar(90, 91, 255, 255), mask);
+        return Cv2.CountNonZero(mask) > 0;
+    }
+
+    // 调用方先确认战斗 HUD 可见。读不到有效图像时返回 null，只有可读画面没有色带才返回 0。
+    internal static double? MeasurePercent(Mat image)
+    {
+        if (image.Empty() || (image.Type() != MatType.CV_8UC3 && image.Type() != MatType.CV_8UC4))
+            return null;
+
+        // 以底边中心为锚点，1080p 的取样框为 (840, 1000, 220, 20)。
+        var scale = Math.Min(image.Width / 1920d, image.Height / 1080d);
+        var rect = new Rect(image.Width / 2 - (int)Math.Round(120 * scale),
+            image.Height - (int)Math.Round(80 * scale),
+            (int)Math.Round(220 * scale), (int)Math.Round(20 * scale));
+        if (rect.Width < 6 || rect.Height < 2)
+            return null;
+
+        using var crop = new Mat(image, rect);
+        using var mask = new Mat();
+        using var projection = new Mat();
+        Cv2.InRange(crop, LowerBgr, UpperBgr, mask);
+        Cv2.Reduce(mask, projection, 0, ReduceTypes.Sum, MatType.CV_32S);
+        return MeasureProjection(projection.AsSpan<int>());
+    }
+
+    // 每列的掩码和为 255 × 有效像素数。至少六列各有两像素，拒绝单行高亮和孤立噪声。
+    internal static double MeasureProjection(ReadOnlySpan<int> sums)
+    {
+        const int minColumn = 2 * 255;
+        double longest = 0;
+        for (var x = 0; x + 1 < sums.Length;)
+        {
+            if (sums[x] < minColumn || sums[x + 1] < minColumn)
+            {
+                x++;
+                continue;
+            }
+
+            var start = x;
+            var end = x;
+            var columns = 0;
+            var total = 0;
+            // 允许最多两列连续缺口，保留色带完整长度。
+            for (; x < sums.Length && x - end <= 3; x++)
+            {
+                if (sums[x] < minColumn)
+                    continue;
+                // 缺口之后至少重新出现两列，孤立亮点不能把边界向外移动。
+                if (x > end + 1 && (x + 1 == sums.Length || sums[x + 1] < minColumn))
+                    continue;
+                end = x;
+                total += sums[x];
+                columns++;
+            }
+
+            var width = end - start + 1;
+            if (columns < 6 || columns * 4 < width * 3)
+                continue;
+
+            // 用内部有效列的平均高度给左右边缘加权，内部断列不改变契量。
+            var height = (double)(total - sums[start] - sums[end]) / (columns - 2);
+            var length = width - 2 + Math.Min(1, sums[start] / height) + Math.Min(1, sums[end] / height);
+            longest = Math.Max(longest, length);
+        }
+
+        return sums.IsEmpty ? 0 : longest * 200 / sums.Length;
+    }
+
+    // 保留既有取色与参数方向：QiKong 越大，越靠血条左侧取样，要求的契量越高。
     public static bool HasBond(Mat image, int qiKong)
     {
         var width = Math.Clamp(220 - Math.Clamp(qiKong, 0, 220), 1, 220);
         using var crop = new Mat(image, new Rect(840, 1000, width, 20));
-        using var rgb = new Mat();
         using var mask = new Mat();
-        Cv2.CvtColor(crop, rgb, ColorConversionCodes.BGR2RGB);
-        Cv2.InRange(rgb, LowerRgb, UpperRgb, mask);
+        Cv2.InRange(crop, LowerBgr, UpperBgr, mask);
         using var labels = new Mat();
         using var stats = new Mat();
         using var centroids = new Mat();

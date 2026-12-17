@@ -726,8 +726,8 @@ public class Avatar
     private bool IsIndexRectWhite(ImageRegion region, Rect rect)
     {
         // 剪裁出IndexRect区域
-        var indexRa = region.DeriveCrop(rect);
-        using var mat = indexRa.CacheGreyMat;
+        using var indexRa = region.DeriveCrop(rect);
+        var mat = indexRa.CacheGreyMat;
         var count = OpenCvCommonHelper.CountGrayMatColor(mat, 251, 255);
         if (count * 1.0 / (mat.Width * mat.Height) > 0.5)
         {
@@ -799,82 +799,17 @@ public class Avatar
     internal void AttackForPickup(int ms, CancellationToken stop) => AttackCore(ms, stop);
 
     private void AttackCore(int ms, CancellationToken? pickupStop)
-{
-    var lastChargeTime = DateTime.UtcNow;
-
-    while (ms >= 0)
     {
-        pickupStop?.ThrowIfCancellationRequested();
-        if (Ct is { IsCancellationRequested: true })
+        if (pickupStop == null && _arlecchinoCheck != null && ArlecchinoAutoEnabled && Name == "阿蕾奇诺")
         {
+            RunArlecchino(ms);
             return;
         }
 
-        if (ArlecchinoAutoEnabled && Name == "阿蕾奇诺")
+        while (ms >= 0)
         {
-            if (AutoFightTask.FightEndTotoly)
-            {
-                return;
-            }
-            using var region1 = CaptureToRectArea();
-            // 保命 Q 必须先于闪 A、补 E 和收契，确认状态保存在 Avatar 上，跨短普攻段延续。
-            if (TryArlecchinoAutoBurst(region1) || ArlecchinoCombatStopped)
-            {
-                return;
-            }
-
-            // 每隔5秒执行一次 Charge(350)
-            if ((DateTime.UtcNow - lastChargeTime).TotalMilliseconds >= 1080)
-            {
-                // Logger.LogWarning("闪A");
-                InputHub.Foreground.SimulateAction(GIActions.SprintMouse, KeyType.KeyDown);
-                InputHub.Foreground.SimulateAction(GIActions.NormalAttack, KeyType.KeyDown);
-                InputHub.Foreground.SimulateAction(GIActions.MoveBackward,KeyType.KeyDown);
-                InputHub.Foreground.SimulateAction(GIActions.NormalAttack, KeyType.KeyUp);
-                Sleep(35); // 冲刺不能被cts取消
-                InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
-                Sleep(20); // 冲刺不能被cts取消
-                InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
-                Sleep(15); // 冲刺不能被cts取消
-                InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
-                InputHub.Foreground.SimulateAction(GIActions.SprintMouse, KeyType.KeyUp);
-                InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
-                InputHub.Foreground.SimulateAction(GIActions.MoveBackward,KeyType.KeyUp);
-                InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
-                InputHub.Foreground.SimulateAction(GIActions.MoveForward);
-                InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
-                if (Ct is { IsCancellationRequested: true } || AutoFightTask.FightEndTotoly)
-                {
-                    return;
-                }
-                InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
-                lastChargeTime = DateTime.UtcNow; // 重置计时
-                return;
-            }
-            else
-            {
-                InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
-            }
-            
-            if (TryCollectArlecchinoBond("特化检测") || ArlecchinoCombatStopped)
-            {
-                return;
-            }
-
-            InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
-            Sleep(100, Ct);
-            
-            
-            if (Ct is { IsCancellationRequested: true } || AutoFightTask.FightEndTotoly)
-            {
-                return;
-            }
-            
-            ms -= 50;
-            Sleep(50, Ct);
-        }
-        else
-        {
+            pickupStop?.ThrowIfCancellationRequested();
+            if (Ct.IsCancellationRequested) return;
             InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
             ms -= 200;
             if (pickupStop is { } stop)
@@ -883,154 +818,35 @@ public class Avatar
                 Sleep(200, Ct);
         }
     }
-}
-    
-    private readonly ArlecchinoAutoEqState _arlecchinoAutoEq = new();
+
+    private ArlecchinoAutoEqState _arlecchinoHealth = new();
+    private ArlecchinoBondTracker _arlecchinoBond = new();
+    private ArlecchinoFightState _arlecchinoState = new();
+    private Func<bool>? _arlecchinoCheck;
+    private int _collectPercent;
+    private int _skillCdForQ;
+
+    internal void BeginArlecchino(AutoFightParam param, Func<bool> check)
+    {
+        _arlecchinoHealth = new();
+        _arlecchinoBond = new();
+        _arlecchinoState = new() { WeaponAt = _arlecchinoState.WeaponAt };
+        _arlecchinoCheck = check;
+        _collectPercent = param.ArlecchinoCollectPercent;
+        _skillCdForQ = param.SkillCdForQ;
+    }
+
+    internal void EndArlecchino() => _arlecchinoCheck = null;
+
+    private void RunArlecchino(int ms)
+    {
+        if (_arlecchinoCheck == null || Ct.IsCancellationRequested || AutoFightTask.FightEndTotoly) return;
+        using (var region = CaptureToRectArea()) ThrowWhenDefeated(region, Ct);
+        using var monitor = new ArlecchinoMonitor(this, _arlecchinoCheck, _arlecchinoBond, _arlecchinoHealth);
+        new ArlecchinoRotation(monitor, _arlecchinoState, _collectPercent, _skillCdForQ).Run(ms);
+    }
 
     public bool IsQi(ImageRegion ra) => ArlecchinoBondDetector.HasBond(ra.SrcMat, QiKong);
-
-    private bool ArlecchinoCombatStopped => Ct.IsCancellationRequested || AutoFightTask.FightEndTotoly;
-
-    private bool TryArlecchinoAutoBurst(ImageRegion region, bool allowEmptyBond = true)
-    {
-        if (ArlecchinoCombatStopped || region.Find(ElementAssets.Instance.PaimonMenuRo).IsEmpty())
-        {
-            return false;
-        }
-
-        var now = DateTime.UtcNow;
-        _arlecchinoAutoEq.Observe(CombatHealthDetector.IsRedBlood(region), IsQi(region), now);
-        var cd = allowEmptyBond && !_arlecchinoAutoEq.IsRedBloodConfirmed && _arlecchinoAutoEq.IsEmptyBondConfirmed
-            ? GetSkillCurrentCd(region) : 0;
-        if (!_arlecchinoAutoEq.ShouldTryBurst(now, cd,
-                TaskContext.Instance().Config.AutoFightConfig.SkillCdForQ, allowEmptyBond) ||
-            IsBurstReadyByClassify(region) != BurstReadyState.Ready)
-        {
-            return false;
-        }
-
-        _arlecchinoAutoEq.BurstAttempted(now);
-        if (_arlecchinoAutoEq.IsRedBloodConfirmed)
-        {
-            Logger.LogInformation("特化检测：阿蕾奇诺->红血放Q");
-        }
-        else
-        {
-            Logger.LogInformation("特化检测：阿蕾奇诺->契空放Q，E-CD:{Cd}", cd);
-        }
-        InputHub.Foreground.SimulateAction(GIActions.ElementalBurst);
-        Sleep(100, Ct);
-        if (ArlecchinoCombatStopped)
-        {
-            return true;
-        }
-
-        using var after = CaptureToRectArea();
-        ThrowWhenDefeated(after, Ct);
-        if (after.Find(ElementAssets.Instance.PaimonMenuRo).IsEmpty() ||
-            IsBurstReadyByClassify(after) == BurstReadyState.Cooldown)
-        {
-            Sleep(1995, Ct);
-        }
-        else
-        {
-            Logger.LogDebug("特化检测：阿蕾奇诺->Q已发送，释放尚未确认");
-        }
-
-        return true;
-    }
-
-    internal void UseArlecchinoOpeningTxtSkill(bool hold)
-    {
-        if (!TryCollectArlecchinoBond("特化检测UseSkill", openingSkill: true))
-        {
-            UseSkill(hold);
-        }
-    }
-
-    private bool TryCollectArlecchinoBond(string logPrefix, bool openingSkill = false)
-    {
-        if (ArlecchinoCombatStopped || !_arlecchinoAutoEq.CanCollect(DateTime.UtcNow, openingSkill))
-        {
-            return false;
-        }
-
-        using var before = CaptureToRectArea();
-        // TXT 首个 E 是显式开场指令，不必等契量耗尽或进入自动补 E 的退避窗口。
-        if (!openingSkill && TryArlecchinoAutoBurst(before))
-        {
-            return true;
-        }
-
-        if (ArlecchinoCombatStopped || (!openingSkill && IsQi(before)) ||
-            before.Find(ElementAssets.Instance.PaimonMenuRo).IsEmpty() ||
-            IsESkillReadyByClassify(before).State != SkillCdState.Ready)
-        {
-            return false;
-        }
-
-        try
-        {
-            if (openingSkill)
-                Logger.LogInformation("{Prefix}：阿蕾奇诺->开场放E", logPrefix);
-            else
-                Logger.LogInformation("{Prefix}：阿蕾奇诺->空契放E", logPrefix);
-            for (var tap = 0; tap < 3; tap++)
-            {
-                if (ArlecchinoCombatStopped) return true;
-                InputHub.Foreground.SimulateAction(GIActions.ElementalSkill);
-                Sleep(50, Ct);
-            }
-
-            Sleep(600, Ct);
-            if (ArlecchinoCombatStopped) return true;
-            using var afterSkill = CaptureToRectArea();
-            if (TryArlecchinoAutoBurst(afterSkill, allowEmptyBond: false)) return true;
-            if (IsESkillReadyByClassify(afterSkill).State != SkillCdState.Cooldown)
-            {
-                Logger.LogInformation("{Prefix}：阿蕾奇诺->E释放未确认，跳过收契", logPrefix);
-                return true;
-            }
-
-            for (var attempt = 0; attempt < 4; attempt++)
-            {
-                if (ArlecchinoCombatStopped) return true;
-                using var beforeCharge = CaptureToRectArea();
-                ThrowWhenDefeated(beforeCharge, Ct);
-                if (TryArlecchinoAutoBurst(beforeCharge, allowEmptyBond: false)) return true;
-                if (beforeCharge.Find(ElementAssets.Instance.PaimonMenuRo).IsEmpty()) return true;
-                var hadBond = IsQi(beforeCharge);
-                if (!ArlecchinoAutoEqDecisions.ShouldChargeForCollection(hadBond, openingSkill, attempt))
-                {
-                    Logger.LogInformation("{Prefix}：阿蕾奇诺->已检测到契，结束收契", logPrefix);
-                    return true;
-                }
-
-                Charge(450);
-                Sleep(attempt == 3 ? 400 : 150, Ct);
-                if (ArlecchinoCombatStopped) return true;
-                using var afterCharge = CaptureToRectArea();
-                if (TryArlecchinoAutoBurst(afterCharge, allowEmptyBond: false)) return true;
-                if (IsQi(afterCharge))
-                {
-                    if (hadBond)
-                        Logger.LogInformation("{Prefix}：阿蕾奇诺->已发送开场收契重击，重击前后均有契", logPrefix);
-                    else
-                        Logger.LogInformation("{Prefix}：阿蕾奇诺->回收契成功..", logPrefix);
-                    return true;
-                }
-
-                Logger.LogInformation("{Prefix}：阿蕾奇诺->回收契失败，重试..", logPrefix);
-            }
-
-            return true;
-        }
-        finally
-        {
-            // 收契结束后留出退避时间；后续普攻仍先检查红血 Q。
-            _arlecchinoAutoEq.CollectionFinished(DateTime.UtcNow);
-        }
-    }
 
     public static bool IsReady(ImageRegion ra, int x, int y, int w, int h, Scalar lower, Scalar upper, int num = 1)
     {
@@ -1097,20 +913,10 @@ public class Avatar
 
             var mwk = false;
 
-            if (ArlecchinoAutoEnabled && Name == "阿蕾奇诺")
+            if (pickupStop == null && _arlecchinoCheck != null && ArlecchinoAutoEnabled && Name == "阿蕾奇诺")
             {
-                using var region1 = CaptureToRectArea();
-                if (TryArlecchinoAutoBurst(region1)) return false;
-                if (!IsQi(region1) && !ArlecchinoCombatStopped)
-                {
-                    // 显式 E 入口也先复核，不能把单帧漏检直接变成一组重击。
-                    Sleep(120, Ct);
-                    if (ArlecchinoCombatStopped) return false;
-                    using var confirmed = CaptureToRectArea();
-                    if (TryArlecchinoAutoBurst(confirmed)) return false;
-                    TryCollectArlecchinoBond("特化检测UseSkill");
-                }
-
+                // TXT 首个 E 和 attack 共用一次开场索敌，后续 E 由特化策略控制。
+                if (_arlecchinoState.Opening) RunArlecchino(0);
                 return false;
             }
             else if (Name == "玛薇卡")
@@ -1399,8 +1205,8 @@ public class Avatar
     /// <returns>OCR 识别到的 E 技能剩余 CD 秒数；无法识别为有效正数时返回 0</returns>
     public double ReadSkillCdSecondsByOcr(ImageRegion imageRegion)
     {
-        var eRa = imageRegion.DeriveCrop(AutoFightAssets.Get(imageRegion).ECooldownRect);
-        var eRaWhite = OpenCvCommonHelper.InRangeHsv(eRa.SrcMat, new Scalar(0, 0, 235), new Scalar(0, 25, 255));
+        using var eRa = imageRegion.DeriveCrop(AutoFightAssets.Get(imageRegion).ECooldownRect);
+        using var eRaWhite = OpenCvCommonHelper.InRangeHsv(eRa.SrcMat, new Scalar(0, 0, 235), new Scalar(0, 25, 255));
         var text = OcrFactory.Paddle.OcrWithoutDetector(eRaWhite);
         var cd = StringUtils.TryParseDouble(text);
         return cd > 0 ? cd : 0;
@@ -1482,7 +1288,9 @@ public class Avatar
     internal static BurstReadyState IsBurstReadyByClassify(ImageRegion imageRegion)
     {
         using var qRa = imageRegion.DeriveCrop(AutoFightAssets.Get(imageRegion).QRectForClassify);
-        var result = QBurstClassifierLazy.Value.Predictor.Classify(qRa.CacheImage);
+        YoloResult<Classification> result;
+        lock (QBurstClassifierLazy)
+            result = QBurstClassifierLazy.Value.Predictor.Classify(qRa.CacheImage);
         var topClass = result.GetTopClass();
         var topClassName = topClass.Name.Name;
         // Logger.LogInformation("Q技能冷却分类：{ClassName}，置信度：{Confidence:F2}", topClassName, topClass.Confidence);

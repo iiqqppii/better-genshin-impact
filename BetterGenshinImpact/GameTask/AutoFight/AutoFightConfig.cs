@@ -63,7 +63,7 @@ public partial class AutoFightConfig : ObservableObject
     /// 阿蕾奇诺红血才放Q 开关。
     /// 开启后，阿蕾奇诺仅在当前出战角色红血时才释放元素爆发Q（KeyPress 与 UseBurst 两处入口）。
     /// 默认 false（关闭）：关闭时阿蕾奇诺正常释放Q，与本功能引入前等价。
-    /// 注意：Avatar.cs 读全局战斗配置实例(TaskContext.Instance().Config.AutoFightConfig)。
+    /// 普攻自动 EQ 的低契重置不受此开关限制。
     /// </summary>
     [ObservableProperty] private bool _arlecchinoBurstLowHpGateEnabled = false;
 
@@ -71,13 +71,13 @@ public partial class AutoFightConfig : ObservableObject
     
     [ObservableProperty] private bool _arlecchinoAutoEnabled = false;
 
+    // 保留旧版取样区域参数，避免将像素值误作生命之契百分比。
     [ObservableProperty] private int _qiKong = 0;
 
-    /// <summary>
-    /// 契空放 Q 时元素战技（E）剩余 CD 阈值：仅当 cc &gt; SkillCdForQ 且未处于契空状态才触发放 Q（红血不受此限制）。
-    /// 默认 5，与本功能引入前 Avatar.cs 中硬编码的 (cc &gt; 5) 逐字节等价。
-    /// 注意：Avatar.cs 读全局战斗配置实例 TaskContext.Instance().Config.AutoFightConfig。
-    /// </summary>
+    /// <summary>二命阿蕾奇诺施放 E 后，生命之契低于此百分比时重击收契。</summary>
+    [ObservableProperty] private int _arlecchinoCollectPercent = 60;
+
+    /// <summary>契量不超过 30% 时，E 剩余冷却秒数须大于此值才自动放 Q。红血保命不受限制。</summary>
     [ObservableProperty] private int _skillCdForQ = 5;
 
     /// <summary>

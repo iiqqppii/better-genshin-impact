@@ -156,9 +156,7 @@ public class CombatCommand
         }
     }
 
-    public void Execute(Avatar avatar) => Execute(avatar, arlecchinoOpeningSkill: false);
-
-    internal void Execute(Avatar avatar, bool arlecchinoOpeningSkill)
+    public void Execute(Avatar avatar)
     {
         if (Method == Method.Skill)
         {
@@ -179,10 +177,7 @@ public class CombatCommand
                 avatar.WaitSkillCd().Wait();
             }
 
-            if (arlecchinoOpeningSkill)
-                avatar.UseArlecchinoOpeningTxtSkill(hold);
-            else
-                avatar.UseSkill(hold);
+            avatar.UseSkill(hold);
         }
         else if (Method == Method.Burst)
         {
