@@ -1,4 +1,6 @@
 using System;
+using System.Threading;
+using System.Threading.Tasks;
 using BetterGenshinImpact.Core.Simulator.Extensions;
 using BetterGenshinImpact.GameTask.AutoFight.Model;
 using static BetterGenshinImpact.Core.Simulator.Extensions.GIActions;
@@ -11,6 +13,8 @@ internal readonly record struct ArlecchinoReading(
     SkillCdState Skill, long SkillAt, double? Cooldown, bool QReady, long BurstAt)
 {
     public long IncreasedAt { get; init; }
+    public long StableFrameAt { get; init; }
+    public bool HudHidden { get; init; }
     public bool ChangedSince(ArlecchinoReading start) =>
         Increases != start.Increases || Decreases != start.Decreases;
 }
@@ -29,13 +33,57 @@ internal interface IArlecchinoCombat
 // 同一场战斗的多个 attack 段共用，切换角色后不沿用旧截图。
 internal sealed class ArlecchinoFightState
 {
+    // 一场战斗只有一个回点循环。先通知攻击单元退出，等所有 Hold 的 finally 松键后才接管移动。
+    private readonly SemaphoreSlim _input = new(1, 1);
+    private volatile bool _returning;
+    public bool Returning => _returning;
+    public bool Started;
+    public bool AwaitingReturnFrame;
     public bool Opening = true;
+    public int OpeningNormalsRemaining = 3;
     public long? WeaponAt;
     public long? PendingSkillAt;
     public long NormalSince;
     public long NextBurst;
     public long NextProbe;
     public int RequiredAttacks;
+
+    public IDisposable? TryBeginCommand() =>
+        !_returning && _input.Wait(0) ? new InputLease(this, false) : null;
+
+    public async Task<IDisposable> BeginDistanceReturnAsync(CancellationToken token)
+    {
+        _returning = true;
+        try
+        {
+            await _input.WaitAsync(token).ConfigureAwait(false);
+            return new InputLease(this, true);
+        }
+        catch
+        {
+            _returning = false;
+            throw;
+        }
+    }
+
+    private sealed class InputLease(ArlecchinoFightState state, bool moving) : IDisposable
+    {
+        public void Dispose()
+        {
+            if (moving)
+            {
+                if (state.Started)
+                {
+                    state.AwaitingReturnFrame = true;
+                    state.Opening = true;
+                    state.OpeningNormalsRemaining = 0;
+                    state.RequiredAttacks = 0;
+                }
+                state._returning = false;
+            }
+            state._input.Release();
+        }
+    }
 }
 
 internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFightState state,
@@ -54,12 +102,16 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
     private bool _ended;
     private bool _holdingInput;
 
+    // 仅开场普攻允许在确认出战、尚未取得第一份稳定契量时操作。HUD 消失仍要松键。
+    private bool CanHold(ArlecchinoReading frame) => frame.Bond.HasValue ||
+        (state.Opening && state.OpeningNormalsRemaining > 0 && !frame.HudHidden && frame.ChangedAt == 0);
+
     // 中断只退出当前单元，按键在调用栈逐层释放。战斗取消和 check 结束优先于红血。
     private bool Interrupted()
     {
-        if (_ended || game.Stopped) return true;
+        if (_ended || game.Stopped || state.Returning) return true;
         var current = game.Read();
-        return (_holdingInput && current.Bond == null) || (!_saving && CanRescue(current)) ||
+        return (_holdingInput && !CanHold(current)) || (!_saving && CanRescue(current)) ||
                (_search is { } start && current.ChangedSince(start));
     }
 
@@ -80,7 +132,7 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
 
     private bool Hold(GIActions key, Func<bool> action)
     {
-        if (Interrupted() || game.Read().Bond == null) return false;
+        if (Interrupted() || !CanHold(game.Read())) return false;
         var wasHolding = _holdingInput;
         _holdingInput = true;
         try
@@ -112,27 +164,41 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
 
     public void Run(int durationMs)
     {
-        var end = game.Now + Math.Max(0, durationMs);
-        // 首帧不可用时不盲放技能，也不把 HUD 消失算作空契。
-        var deadline = game.Now + 800;
-        while (!game.Stopped && game.Now < deadline)
+        if (game.Stopped || state.Returning) return;
+        state.Started = true;
+        if (state.AwaitingReturnFrame)
         {
-            var first = game.Read();
-            if (first.Bond.HasValue && first.SkillAt != 0) break;
-            game.WaitForUpdate(30);
+            // 回点路上的变化和最后一帧待确认的变化都不能算作新一轮索敌命中。
+            var resumed = game.Now;
+            while (game.Read().StableFrameAt <= resumed)
+            {
+                if (game.Stopped || state.Returning || game.Now - resumed >= 250) return;
+                game.WaitForUpdate(30);
+            }
+            state.AwaitingReturnFrame = false;
         }
-
-        do
+        var end = game.Now + Math.Max(0, durationMs);
+        while (!game.Stopped && !_ended && !state.Returning)
         {
-            if (game.Stopped || _ended) break;
             var current = game.Read();
             if (CanRescue(current))
             {
                 Burst(rescue: true);
             }
+            else if (state.Opening && state.OpeningNormalsRemaining > 0 && CanHold(current))
+            {
+                // 用三个完整普攻单元覆盖首次采样和技能模型加载。首条 E（时长为 0）也执行完整开场。
+                if (Normal())
+                {
+                    state.OpeningNormalsRemaining--;
+                    continue;
+                }
+            }
             else if (current.Bond is not double bond)
             {
                 game.WaitForUpdate(30);
+                // 即使首条指令是 E，补到有效帧时也先完成开场索敌。
+                if (state.Opening && game.Read().Bond.HasValue) continue;
             }
             else if (state.Opening)
             {
@@ -164,7 +230,9 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
             {
                 Normal();
             }
-        } while (!_ended && !game.Stopped && (game.Now < end || CanRescue(game.Read())));
+
+            if (game.Now >= end && !CanRescue(game.Read())) break;
+        }
     }
 
     private void Search()
@@ -225,9 +293,10 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
             if (!Charge() || !TapAttack() || !Check()) return;
             var result = game.Read();
             if (result.Increases != start.Increases) state.WeaponAt = result.IncreasedAt;
-            if (result.ChangedSince(start) || result.Bond <= 30)
+            // check 只能确认战斗仍在继续，零契或低契也要有契量变化才能确认命中。
+            if (result.ChangedSince(start))
                 CastSkill();
-            else if (result.Bond > 30)
+            else
                 Search();
             state.NormalSince = game.Now;
         }

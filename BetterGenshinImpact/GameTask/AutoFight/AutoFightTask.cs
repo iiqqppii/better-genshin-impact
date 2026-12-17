@@ -794,7 +794,7 @@ public class AutoFightTask : ISoloTask
         var detectDelayTime = (_taskParam.FinishDetectConfig.EndModel&& _taskParam.FinishDetectConfig.RotateFindEnemyEnabled) || _taskParam.FinishDetectConfig.PaimonEndModel ? _finishDetectConfig.FastCheckDelay : _finishDetectConfig.DetectDelayTime;
 
         var arlecchino = _taskParam.ArlecchinoAutoEnabled ? combatScenes.SelectAvatar("阿蕾奇诺") : null;
-        arlecchino?.BeginArlecchino(_taskParam, () =>
+        bool CheckArlecchinoFightEnd()
         {
             if (FightEndTotoly || cts2.IsCancellationRequested) return true;
             if (!_taskParam.FightFinishDetectEnabled) return false;
@@ -806,7 +806,7 @@ public class AutoFightTask : ISoloTask
                 FightEndTotoly = true;
             }
             return FightEndTotoly;
-        });
+        }
 
         Avatar? guardianAvatar = null;
         if (!string.IsNullOrWhiteSpace(_taskParam.GuardianAvatar))
@@ -990,6 +990,9 @@ public class AutoFightTask : ISoloTask
             
             try
             {
+                // 上场战斗的结束标志已清除。整场 TXT 战斗共用一次读屏任务，包括指令间的 check。
+                var arlecchinoState = arlecchino?.BeginArlecchino(_taskParam, CheckArlecchinoFightEnd);
+
                 // multiplayer-kazuha-pre-cast-positioning EB2: 联机锄地 + 万叶玩家场景下，启动独立"持续回点"后台任务。
                 // 必须放在 FightEndTotoly = false 之后，否则会读到上一场战斗结束遗留的 stale true，循环立即退出。
                 // 与 fightTask 主循环并行运行，绑定同一 cts2.Token（战斗结束/取消时统一终止）。
@@ -1002,13 +1005,14 @@ public class AutoFightTask : ISoloTask
                     // fight-end-return-loop-not-joined-movement-overlap-fix:
                     // 用专用回点 CTS（linked cts2）派生 token，保存 Task 引用供战斗结束 join。
                     _returnLoopCts = CancellationTokenSource.CreateLinkedTokenSource(cts2.Token);
-                    _kazuhaReturnLoopTask = Task.Run(() => KazuhaContinuousReturnLoopAsync(_returnLoopCts.Token), _returnLoopCts.Token);
+                    _kazuhaReturnLoopTask = Task.Run(() => KazuhaContinuousReturnLoopAsync(_returnLoopCts.Token, arlecchinoState), _returnLoopCts.Token);
                 }
                 else if (_taskParam.FinishDetectConfig.ReturnToFightPointEnabled)
                 {
-                    // 通用版循环：距离触发 + 时间触发并存
+                    // 仆人特化只允许超距回点。校验和执行都忽略定时设置，保留距离回点的最小间隔。
                     var rotateFindEnemyEnabled = _taskParam.FinishDetectConfig.RotateFindEnemyEnabled;
-                    var timeTriggerEnabled = _taskParam.FinishDetectConfig.ReturnToFightPointTimeTriggerEnabled;
+                    var timeTriggerEnabled = !_taskParam.ArlecchinoAutoEnabled &&
+                                             _taskParam.FinishDetectConfig.ReturnToFightPointTimeTriggerEnabled;
                     var intervalMs = _taskParam.FinishDetectConfig.ReturnToFightPointIntervalMs;
                     var triggerDistance = _taskParam.FinishDetectConfig.ReturnToFightPointTriggerDistance;
                     var stopDistance = _taskParam.FinishDetectConfig.ReturnToFightPointStopDistance;
@@ -1029,7 +1033,7 @@ public class AutoFightTask : ISoloTask
                         _returnLoopCts = CancellationTokenSource.CreateLinkedTokenSource(cts2.Token);
                         _generalReturnLoopTask = Task.Run(() => GeneralReturnToFightPointLoopAsync(
                             _returnLoopCts.Token, intervalMs, triggerDistance, stopDistance,
-                            timeTriggerEnabled, timeTriggerSeconds, rotateFindEnemyEnabled), _returnLoopCts.Token);
+                            timeTriggerEnabled, timeTriggerSeconds, rotateFindEnemyEnabled, arlecchinoState), _returnLoopCts.Token);
                     }
                     else
                     {
@@ -1118,6 +1122,16 @@ public class AutoFightTask : ISoloTask
                         
                         var command = combatCommands[i];
                         var lastCommand = i == 0 ? command : combatCommands[i - 1];
+                        // 回点期间保留当前 TXT 指令，仍经过上方的战斗超时检查。切人和指令末尾的 check 也会发键。
+                        var commandState = command.Name == arlecchino?.Name ? arlecchinoState : null;
+                        if (commandState != null && (FightEndTotoly || cts2.IsCancellationRequested)) break;
+                        using var combatInput = commandState?.TryBeginCommand();
+                        if (commandState != null && combatInput == null)
+                        {
+                            await Task.Delay(30, cts2.Token);
+                            i--;
+                            continue;
+                        }
                         
                         #region 盾奶位技能优先和自动EQ功能
                         
@@ -1630,6 +1644,12 @@ public class AutoFightTask : ISoloTask
                             command.Execute(combatScenes, lastCommand);
                         }
                         if (autoArlecchino && FightEndTotoly) break;
+                        if (arlecchinoAction && commandState?.Returning == true)
+                        {
+                            // 先让回点取得控制权。恢复同一条指令时，以新一帧契量重新索敌。
+                            i--;
+                            continue;
+                        }
                         //统计战斗人次
                         if (i == combatCommands.Count - 1 || command.Name != combatCommands[i + 1].Name)
                         {
@@ -3655,7 +3675,7 @@ public class AutoFightTask : ISoloTask
     /// （原设计放在 SeekAndFightAsync 内部，但 SeekAndFightAsync 仅在 RotateFindEnemyEnabled
     /// 启用时调用，对默认用户无效；故搬出独立后台 Task 保证全场景覆盖）。
     /// </summary>
-    private async Task KazuhaContinuousReturnLoopAsync(CancellationToken token)
+    private async Task KazuhaContinuousReturnLoopAsync(CancellationToken token, ArlecchinoFightState? arlecchino)
     {
         const int returnIntervalMs = 1000;
         const double returnDistanceThreshold = 1.0;
@@ -3736,6 +3756,8 @@ public class AutoFightTask : ISoloTask
 
                 try
                 {
+                    using var returnInput = arlecchino == null ? null : await arlecchino.BeginDistanceReturnAsync(token);
+                    if (returnInput != null && (FightEndTotoly || token.IsCancellationRequested || IsTeleportingToStatue)) return;
                     fightWaypoint.MoveMode = MoveModeEnum.Walk.Code;
                     // BC2 距离自适应（改动 1b）：复用 PathExecutorDecisions.ShouldPreMoveTo(realtimeDistance, 4.0)
                     // 分流——远距离（> 4.0）用 MoveTo 真寻路拉回，近距离（<= 4.0）保持原 MoveCloseTo 精接近。
@@ -3834,7 +3856,8 @@ public class AutoFightTask : ISoloTask
         double stopDistance,
         bool timeTriggerEnabled,
         int timeTriggerSeconds,
-        bool rotateFindEnemyEnabled)
+        bool rotateFindEnemyEnabled,
+        ArlecchinoFightState? arlecchino)
     {
         const int distanceTolerance = 2;  // 触发 / 停止判定连续命中次数容差，过滤位置识别瞬时误差
         var lastReturnAt = DateTime.MinValue;
@@ -3951,7 +3974,7 @@ public class AutoFightTask : ISoloTask
                 // 再判时间触发（仅在距离触发未命中时判定，节流共享）
                 bool timeTriggered = false;
                 double elapsedSinceEnemySec = 0;
-                if (!distanceTriggered)
+                if (timeTriggerEnabled && !distanceTriggered)
                 {
                     elapsedSinceEnemySec = (DateTime.UtcNow - LastEnemySeenAt).TotalSeconds;
                     timeTriggered = AutoFightSeekDecisions.ShouldTriggerTimeReturn(
@@ -3979,6 +4002,10 @@ public class AutoFightTask : ISoloTask
 
                 try
                 {
+                    // 仅距离触发时交接。作用域覆盖 MoveTo 的 finally，确保 W 抬起后才能重新索敌。
+                    using var returnInput = distanceTriggered && arlecchino != null
+                        ? await arlecchino.BeginDistanceReturnAsync(token) : null;
+                    if (returnInput != null && (FightEndTotoly || token.IsCancellationRequested || IsTeleportingToStatue)) return;
                     fightWaypoint.MoveMode = MoveModeEnum.Walk.Code;
                     if (distanceTriggered)
                     {

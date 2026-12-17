@@ -11,7 +11,7 @@ using Microsoft.Extensions.Logging;
 
 namespace BetterGenshinImpact.GameTask.AutoFight.Model;
 
-/// <summary>仆人当前攻击段的读屏任务。只有执行脚本的线程可以操作按键、检查战斗结束。</summary>
+/// <summary>仆人整场战斗共用的读屏任务。只有执行脚本的线程可以操作按键、检查战斗结束。</summary>
 internal sealed class ArlecchinoMonitor : IArlecchinoCombat, IDisposable
 {
     private readonly Avatar _avatar;
@@ -20,28 +20,36 @@ internal sealed class ArlecchinoMonitor : IArlecchinoCombat, IDisposable
     private readonly AutoResetEvent _changed = new(false);
     private readonly object _gate = new();
     private readonly Task _sampling;
-    private readonly ArlecchinoBondTracker _tracker;
-    private readonly ArlecchinoAutoEqState _health;
-    private ArlecchinoReading _current = new(null, 0, 0, 0, false, SkillCdState.Unknown, 0, null, false, 0);
+    private ArlecchinoBondTracker _tracker = new();
+    private ArlecchinoAutoEqState _health = new();
+    private ArlecchinoReading _current = new() { Skill = SkillCdState.Unknown };
+    private volatile bool _offField;
+    private int _avatarGeneration;
     private long _frameAt;
     private long _lastOcr;
     private long _lastWarning = -2000;
     private volatile bool _fast;
 
-    public ArlecchinoMonitor(Avatar avatar, Func<bool> check, ArlecchinoBondTracker tracker,
-        ArlecchinoAutoEqState health)
+    public ArlecchinoMonitor(Avatar avatar, Func<bool> check)
     {
         _avatar = avatar;
         _check = check;
-        _tracker = tracker;
-        _health = health;
         _stop = CancellationTokenSource.CreateLinkedTokenSource(avatar.Ct);
         _sampling = Task.Run(Sample);
     }
 
     public long Now => Stopwatch.GetElapsedTime(0).Ticks / TimeSpan.TicksPerMillisecond;
-    public bool Stopped => _stop.IsCancellationRequested || AutoFightTask.FightEndTotoly;
+    // 切走只打断当前动作，后台采样仍由整场战斗的取消令牌控制。
+    public bool Stopped => _stop.IsCancellationRequested || AutoFightTask.FightEndTotoly || _offField;
     public bool Fast { set => _fast = value; }
+
+    public bool ConfirmActive(ImageRegion region)
+    {
+        // 刚切回时，脚本线程的切人确认可能早于下一次后台采样。
+        if (!HudVisible(region) || (_avatar.IndexRect != default && !_avatar.IsActive(region))) return false;
+        _offField = false;
+        return true;
+    }
 
     public ArlecchinoReading Read()
     {
@@ -49,7 +57,8 @@ internal sealed class ArlecchinoMonitor : IArlecchinoCombat, IDisposable
         {
             var value = _current;
             var now = Now;
-            if (now - _frameAt > 250) value = value with { Bond = null, Red = false };
+            if (_frameAt != 0 && now - _frameAt > 250)
+                value = value with { Bond = null, Red = false, HudHidden = true };
             if (now - value.SkillAt > 350 || value.Bond == null)
                 value = value with { Skill = SkillCdState.Unknown, Cooldown = null };
             if (now - value.BurstAt > 350 || value.Bond == null)
@@ -88,7 +97,7 @@ internal sealed class ArlecchinoMonitor : IArlecchinoCombat, IDisposable
         long lastSkill = -1000, lastBurst = -1000;
         try
         {
-            while (!Stopped)
+            while (!_stop.IsCancellationRequested)
             {
                 var started = Now;
                 ImageRegion? region = null;
@@ -121,7 +130,8 @@ internal sealed class ArlecchinoMonitor : IArlecchinoCombat, IDisposable
                                 if (readBurst) lastBurst = started;
                                 // 同一截图移交给推理任务。慢推理期间不积压旧帧，也不阻塞契、红血采样。
                                 var owned = region;
-                                skills = Task.Run(() => Classify(owned, started, readSkill, readBurst));
+                                var generation = _avatarGeneration;
+                                skills = Task.Run(() => Classify(owned, started, readSkill, readBurst, generation));
                                 region = null;
                             }
                         }
@@ -149,18 +159,33 @@ internal sealed class ArlecchinoMonitor : IArlecchinoCombat, IDisposable
         var visible = HudVisible(region);
         if (visible && _avatar.IndexRect != default && !_avatar.IsActive(region))
         {
-            _stop.Cancel();
-            _changed.Set();
+            if (!_offField)
+            {
+                lock (_gate)
+                {
+                    _offField = true;
+                    _avatarGeneration++;
+                    _tracker = new();
+                    _health = new();
+                    _current = new() { Skill = SkillCdState.Unknown };
+                    _frameAt = 0;
+                }
+                _changed.Set();
+            }
             return false;
         }
+        if (_offField && !visible) return false;
         var bond = visible ? ArlecchinoBondDetector.MeasurePercent(region.SrcMat) : null;
         _tracker.Observe(bond, at, id);
         _health.Observe(visible && ArlecchinoBondDetector.IsRedBlood(region.SrcMat), bond > 0, DateTime.UtcNow);
         lock (_gate)
         {
             _frameAt = at;
+            if (visible) _offField = false;
             _current = _current with
             {
+                HudHidden = !visible,
+                StableFrameAt = _tracker.Stable.HasValue && !_tracker.HasCandidate ? at : 0,
                 Bond = _tracker.Stable, Increases = _tracker.Increases, Decreases = _tracker.Decreases,
                 ChangedAt = _tracker.LastChangedAt, IncreasedAt = _tracker.LastIncreaseAt,
                 Red = _health.IsRedBloodConfirmed
@@ -170,7 +195,7 @@ internal sealed class ArlecchinoMonitor : IArlecchinoCombat, IDisposable
         return visible;
     }
 
-    private void Classify(ImageRegion region, long at, bool readSkill, bool readBurst)
+    private void Classify(ImageRegion region, long at, bool readSkill, bool readBurst, int generation)
     {
         using (region)
         {
@@ -193,6 +218,8 @@ internal sealed class ArlecchinoMonitor : IArlecchinoCombat, IDisposable
                 }
                 lock (_gate)
                 {
+                    // 切走前提交的慢推理可能在切回后才结束。
+                    if (_avatarGeneration != generation) return;
                     _current = _current with
                     {
                         Skill = skill, SkillAt = readSkill ? at : previous.SkillAt, Cooldown = cd,

@@ -800,7 +800,7 @@ public class Avatar
 
     private void AttackCore(int ms, CancellationToken? pickupStop)
     {
-        if (pickupStop == null && _arlecchinoCheck != null && ArlecchinoAutoEnabled && Name == "阿蕾奇诺")
+        if (pickupStop == null && _arlecchinoMonitor != null && ArlecchinoAutoEnabled && Name == "阿蕾奇诺")
         {
             RunArlecchino(ms);
             return;
@@ -819,30 +819,36 @@ public class Avatar
         }
     }
 
-    private ArlecchinoAutoEqState _arlecchinoHealth = new();
-    private ArlecchinoBondTracker _arlecchinoBond = new();
     private ArlecchinoFightState _arlecchinoState = new();
-    private Func<bool>? _arlecchinoCheck;
+    private ArlecchinoMonitor? _arlecchinoMonitor;
     private int _collectPercent;
     private int _skillCdForQ;
 
-    internal void BeginArlecchino(AutoFightParam param, Func<bool> check)
+    internal ArlecchinoFightState BeginArlecchino(AutoFightParam param, Func<bool> check)
     {
-        _arlecchinoHealth = new();
-        _arlecchinoBond = new();
         _arlecchinoState = new() { WeaponAt = _arlecchinoState.WeaponAt };
-        _arlecchinoCheck = check;
         _collectPercent = param.ArlecchinoCollectPercent;
         _skillCdForQ = param.SkillCdForQ;
+        _arlecchinoMonitor = new ArlecchinoMonitor(this, check);
+        return _arlecchinoState;
     }
 
-    internal void EndArlecchino() => _arlecchinoCheck = null;
+    internal void EndArlecchino()
+    {
+        var monitor = _arlecchinoMonitor;
+        _arlecchinoMonitor = null;
+        monitor?.Dispose();
+    }
 
     private void RunArlecchino(int ms)
     {
-        if (_arlecchinoCheck == null || Ct.IsCancellationRequested || AutoFightTask.FightEndTotoly) return;
-        using (var region = CaptureToRectArea()) ThrowWhenDefeated(region, Ct);
-        using var monitor = new ArlecchinoMonitor(this, _arlecchinoCheck, _arlecchinoBond, _arlecchinoHealth);
+        var monitor = _arlecchinoMonitor;
+        if (monitor == null || Ct.IsCancellationRequested || AutoFightTask.FightEndTotoly) return;
+        using (var region = CaptureToRectArea())
+        {
+            ThrowWhenDefeated(region, Ct);
+            if (!monitor.ConfirmActive(region)) return;
+        }
         new ArlecchinoRotation(monitor, _arlecchinoState, _collectPercent, _skillCdForQ).Run(ms);
     }
 
@@ -913,9 +919,9 @@ public class Avatar
 
             var mwk = false;
 
-            if (pickupStop == null && _arlecchinoCheck != null && ArlecchinoAutoEnabled && Name == "阿蕾奇诺")
+            if (pickupStop == null && _arlecchinoMonitor != null && ArlecchinoAutoEnabled && Name == "阿蕾奇诺")
             {
-                // TXT 首个 E 和 attack 共用一次开场索敌，后续 E 由特化策略控制。
+                // TXT 首个 E 和 attack 共用一次开场普攻与索敌，后续 E 由特化策略控制。
                 if (_arlecchinoState.Opening) RunArlecchino(0);
                 return false;
             }
