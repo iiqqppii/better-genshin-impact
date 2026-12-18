@@ -28,11 +28,12 @@ internal static class ArlecchinoBondDetector
         if (image.Empty() || (image.Type() != MatType.CV_8UC3 && image.Type() != MatType.CV_8UC4))
             return null;
 
-        // 以底边中心为锚点，1080p 的取样框为 (840, 1000, 220, 20)。
+        // 契条从血条右端向左增长。原框只到 x=1060，零契首次触发的短色带可能整段落在框外。
         var scale = Math.Min(image.Width / 1920d, image.Height / 1080d);
-        var rect = new Rect(image.Width / 2 - (int)Math.Round(120 * scale),
+        var half = (int)Math.Round(160 * scale);
+        var rect = new Rect(image.Width / 2 - half,
             image.Height - (int)Math.Round(80 * scale),
-            (int)Math.Round(220 * scale), (int)Math.Round(20 * scale));
+            2 * half, (int)Math.Round(20 * scale));
         if (rect.Width < 6 || rect.Height < 2)
             return null;
 
@@ -41,14 +42,15 @@ internal static class ArlecchinoBondDetector
         using var projection = new Mat();
         Cv2.InRange(crop, LowerBgr, UpperBgr, mask);
         Cv2.Reduce(mask, projection, 0, ReduceTypes.Sum, MatType.CV_32S);
-        return MeasureProjection(projection.AsSpan<int>());
+        return MeasureProjection(projection.AsSpan<int>(), (int)Math.Round(220 * scale));
     }
 
     // 每列的掩码和为 255 × 有效像素数。至少六列各有两像素，拒绝单行高亮和孤立噪声。
-    internal static double MeasureProjection(ReadOnlySpan<int> sums)
+    internal static double MeasureProjection(ReadOnlySpan<int> sums, int referenceWidth = 0)
     {
         const int minColumn = 2 * 255;
         double longest = 0;
+        var right = 0;
         for (var x = 0; x + 1 < sums.Length;)
         {
             if (sums[x] < minColumn || sums[x + 1] < minColumn)
@@ -81,10 +83,16 @@ internal static class ArlecchinoBondDetector
             // 用内部有效列的平均高度给左右边缘加权，内部断列不改变契量。
             var height = (double)(total - sums[start] - sums[end]) / (columns - 2);
             var length = width - 2 + Math.Min(1, sums[start] / height) + Math.Min(1, sums[end] / height);
-            longest = Math.Max(longest, length);
+            if (length <= longest) continue;
+            longest = length;
+            right = end + 1;
         }
 
-        return sums.IsEmpty ? 0 : longest * 200 / sums.Length;
+        if (longest == 0) return 0;
+        // 保留旧布局的 220px 标尺。更宽的居中血条按色带右端距中心的两倍换算，
+        // 避免满契时截顶、连续消耗后仍读成 200%。
+        var fullWidth = referenceWidth == 0 ? sums.Length : Math.Max(referenceWidth, 2 * right - sums.Length);
+        return Math.Min(200, longest * 200 / fullWidth);
     }
 
     // 保留既有取色与参数方向：QiKong 越大，越靠血条左侧取样，要求的契量越高。

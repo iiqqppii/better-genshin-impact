@@ -2597,10 +2597,18 @@ public class AutoFightTask : ISoloTask
         }
         
         _totolyFlag = true;
-        // 仆人特化内部、显式 TXT check 和指令结束检查都从这里进入。松键后统一等待，读屏任务继续采样。
-        if (arlecchinoCheck)
+        var strategy = arlecchinoCheck ? avatar?.ArlecchinoStrategy : null;
+        if (strategy != null)
         {
-            try { await Delay(300, ct); }
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!strategy.PrepareCheck())
+                {
+                    _totolyFlag = false;
+                    return FightEndTotoly;
+                }
+            }
             catch
             {
                 _totolyFlag = false;
@@ -2702,6 +2710,15 @@ public class AutoFightTask : ISoloTask
                 }
             }
             
+            if (strategy != null && i == 0)
+            {
+                if (!strategy.CanStartCheck)
+                {
+                    _totolyFlag = false;
+                    return FightEndTotoly;
+                }
+                Logger.LogInformation("仆人特化 check 触发原因：{Reason}", strategy.CheckReason ?? "TXT 指令检查");
+            }
             InputHub.Foreground.SimulateAction(GIActions.OpenPartySetupScreen);
             await Delay(detectDelayTime, _ct);
 

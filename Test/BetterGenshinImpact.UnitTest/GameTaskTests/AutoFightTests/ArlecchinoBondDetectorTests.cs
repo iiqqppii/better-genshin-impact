@@ -61,6 +61,24 @@ public class ArlecchinoBondDetectorTests
     }
 
     [Theory]
+    [InlineData(1920, 1080, 1112, 38)]
+    [InlineData(1280, 720, 740, 25)]
+    [InlineData(2560, 1080, 1432, 38)]
+    public void WideHudTracksFirstWeaponProcAndSubsequentDecreases(int width, int height, int right, int procWidth)
+    {
+        using var image = new Mat(height, width, MatType.CV_8UC4, Scalar.All(0));
+        var y = height - (int)Math.Round(75 * height / 1080d);
+        Assert.Equal(0d, ArlecchinoBondDetector.MeasurePercent(image));
+        foreach (var percent in new[] { 25, 200, 185, 170, 100, 30, 25 })
+        {
+            image.SetTo(Scalar.All(0));
+            int length = (int)Math.Round(procWidth * percent / 25d);
+            Cv2.Rectangle(image, new Rect(right - length, y, length, 3), new Scalar(140, 144, 255, 255), -1);
+            Assert.InRange(ArlecchinoBondDetector.MeasurePercent(image)!.Value, percent - 0.5, percent + 0.5);
+        }
+    }
+
+    [Theory]
     [InlineData(1920, 1080, 808, 1009)]
     [InlineData(1280, 720, 539, 673)]
     [InlineData(2560, 1080, 1128, 1009)]

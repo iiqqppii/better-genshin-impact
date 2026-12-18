@@ -24,6 +24,7 @@ internal sealed class ArlecchinoMonitor : IArlecchinoCombat, IDisposable
     private ArlecchinoAutoEqState _health = new();
     private ArlecchinoReading _current = new() { Skill = SkillCdState.Unknown };
     private volatile bool _offField;
+    private bool _suspectOffField;
     private int _avatarGeneration;
     private long _frameAt;
     private long _lastOcr;
@@ -43,10 +44,14 @@ internal sealed class ArlecchinoMonitor : IArlecchinoCombat, IDisposable
     public bool Stopped => _stop.IsCancellationRequested || AutoFightTask.FightEndTotoly || _offField;
     public bool Fast { set => _fast = value; }
 
+    // 与队伍识别一致。联机只控制一人时没有可切换的编号块，亮色特效不能结束 attack 段。
+    private bool OffField(ImageRegion region) =>
+        _avatar.IndexRect != default && _avatar.CombatScenes.AvatarCount > 1 && !_avatar.IsActive(region);
+
     public bool ConfirmActive(ImageRegion region)
     {
         // 刚切回时，脚本线程的切人确认可能早于下一次后台采样。
-        if (!HudVisible(region) || (_avatar.IndexRect != default && !_avatar.IsActive(region))) return false;
+        if (!HudVisible(region) || OffField(region)) return false;
         _offField = false;
         return true;
     }
@@ -82,7 +87,7 @@ internal sealed class ArlecchinoMonitor : IArlecchinoCombat, IDisposable
         InputHub.Foreground.SimulateAction(action, type);
     }
 
-    public bool CheckFinished() => Stopped || _check();
+    public bool CheckFinished() => !Stopped && _check();
 
     public void WaitForUpdate(int milliseconds)
     {
@@ -157,8 +162,14 @@ internal sealed class ArlecchinoMonitor : IArlecchinoCombat, IDisposable
     private bool Observe(ImageRegion region, long at, long? id)
     {
         var visible = HudVisible(region);
-        if (visible && _avatar.IndexRect != default && !_avatar.IsActive(region))
+        if (visible && OffField(region))
         {
+            // 过滤一帧编号框闪白，避免重置契量计数、提前触发 TXT 末尾检查。
+            if (!_suspectOffField)
+            {
+                _suspectOffField = true;
+                return false;
+            }
             if (!_offField)
             {
                 lock (_gate)
@@ -174,6 +185,7 @@ internal sealed class ArlecchinoMonitor : IArlecchinoCombat, IDisposable
             }
             return false;
         }
+        _suspectOffField = false;
         if (_offField && !visible) return false;
         var bond = visible ? ArlecchinoBondDetector.MeasurePercent(region.SrcMat) : null;
         _tracker.Observe(bond, at, id);

@@ -821,21 +821,18 @@ public class Avatar
 
     private ArlecchinoFightState _arlecchinoState = new();
     private ArlecchinoMonitor? _arlecchinoMonitor;
-    private ArlecchinoActionScript? _searchScript;
-    private ArlecchinoActionScript? _normalScript;
-    private int _collectPercent;
-    private int _skillCdForQ;
+    internal ArlecchinoRotation? ArlecchinoStrategy { get; private set; }
 
     internal ArlecchinoFightState BeginArlecchino(AutoFightParam param, Func<bool> check)
     {
         _arlecchinoState = new() { WeaponAt = _arlecchinoState.WeaponAt };
-        _collectPercent = param.ArlecchinoCollectPercent;
-        _skillCdForQ = param.SkillCdForQ;
-        _searchScript = ArlecchinoActionScript.Parse(param.ArlecchinoSearchScript, ArlecchinoActionScript.Search,
+        var search = ArlecchinoActionScript.Parse(param.ArlecchinoSearchScript, ArlecchinoActionScript.Search,
             error => Logger.LogWarning("仆人特化索敌单元脚本错误，使用默认索敌动作。{Error}", error));
-        _normalScript = ArlecchinoActionScript.Parse(param.ArlecchinoNormalScript, ArlecchinoActionScript.Normal,
+        var normal = ArlecchinoActionScript.Parse(param.ArlecchinoNormalScript, ArlecchinoActionScript.Normal,
             error => Logger.LogWarning("仆人特化普攻单元脚本错误，使用默认普攻动作。{Error}", error));
         _arlecchinoMonitor = new ArlecchinoMonitor(this, check);
+        ArlecchinoStrategy = new ArlecchinoRotation(_arlecchinoMonitor, _arlecchinoState,
+            param.ArlecchinoCollectPercent, param.SkillCdForQ, search, normal);
         return _arlecchinoState;
     }
 
@@ -843,6 +840,7 @@ public class Avatar
     {
         var monitor = _arlecchinoMonitor;
         _arlecchinoMonitor = null;
+        ArlecchinoStrategy = null;
         monitor?.Dispose();
     }
 
@@ -855,7 +853,7 @@ public class Avatar
             ThrowWhenDefeated(region, Ct);
             if (!monitor.ConfirmActive(region)) return;
         }
-        new ArlecchinoRotation(monitor, _arlecchinoState, _collectPercent, _skillCdForQ, _searchScript, _normalScript).Run(ms);
+        ArlecchinoStrategy?.Run(ms);
     }
 
     public bool IsQi(ImageRegion ra) => ArlecchinoBondDetector.HasBond(ra.SrcMat, QiKong);
@@ -1269,6 +1267,7 @@ public class Avatar
             }
 
             // Logger.LogInformation("释放Q");
+            if (ArlecchinoStrategy != null) _arlecchinoState.NeedsAttackBeforeCheck = true;
             InputHub.Foreground.SimulateAction(GIActions.ElementalBurst);
             Sleep(200, Ct);
 
@@ -1770,6 +1769,7 @@ public class Avatar
     /// </summary>
     public void Charge(int ms = 0)
     {
+        if (ArlecchinoStrategy != null) _arlecchinoState.NeedsAttackBeforeCheck = true;
         if (ms == 0)
         {
             ms = 1000;

@@ -18,6 +18,13 @@ internal readonly record struct ArlecchinoReading(
     public bool HudHidden { get; init; }
     public bool ChangedSince(ArlecchinoReading start) =>
         Increases != start.Increases || Decreases != start.Decreases;
+
+    // 采样间隔过长时监控会重建基线，不会递增计数。仅在同一轮零契索敌内补认稳定的新契条。
+    public bool SearchIncreasedSince(ArlecchinoReading start) =>
+        Increases != start.Increases || (start.Bond == 0 && Bond > 0 && StableFrameAt > start.StableFrameAt);
+
+    public bool SearchHitSince(ArlecchinoReading start) =>
+        Decreases != start.Decreases || SearchIncreasedSince(start);
 }
 
 internal interface IArlecchinoCombat
@@ -47,7 +54,7 @@ internal sealed class ArlecchinoFightState
     public long NormalSince;
     public long NextBurst;
     public long NextProbe;
-    public int RequiredAttacks;
+    public bool NeedsAttackBeforeCheck;
 
     public IDisposable? TryBeginCommand() =>
         !_returning && _input.Wait(0) ? new InputLease(this, false) : null;
@@ -78,7 +85,7 @@ internal sealed class ArlecchinoFightState
                     state.AwaitingReturnFrame = true;
                     state.Opening = true;
                     state.OpeningNormalsRemaining = 0;
-                    state.RequiredAttacks = 0;
+                    state.NeedsAttackBeforeCheck = false;
                 }
                 state._returning = false;
             }
@@ -93,8 +100,10 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
 {
     private readonly List<GIActions> _held = new(5);
     private ArlecchinoReading? _search;
+    private ArlecchinoReading? _stalled;
     private bool _saving;
     private bool _ended;
+    internal string? CheckReason { get; private set; }
 
     // 仅开场普攻允许在确认出战、尚未取得第一份稳定契量时操作。HUD 消失仍要松键。
     private bool CanHold(ArlecchinoReading frame) => frame.Bond.HasValue ||
@@ -106,7 +115,9 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
         if (_ended || game.Stopped || state.Returning) return true;
         var current = game.Read();
         return (_held.Count != 0 && !CanHold(current)) || (!_saving && CanRescue(current)) ||
-               (_search is { } start && current.ChangedSince(start));
+               (_search is { } start && current.SearchHitSince(start)) ||
+               (_stalled is { } stalled && (current.Bond is not > 30 || current.ChangedSince(stalled) ||
+                                            current.ChangedAt != stalled.ChangedAt));
     }
 
     private bool CanRescue(ArlecchinoReading current) =>
@@ -138,6 +149,7 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
                 if (step.Type == KeyType.KeyDown)
                 {
                     if (Interrupted() || !CanHold(game.Read())) return false;
+                    if (step.Key == NormalAttack) state.NeedsAttackBeforeCheck = step.IsCharge;
                     _held.Add(step.Key);
                 }
                 else
@@ -163,12 +175,32 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
     private bool Normal() => Execute(normalScript ?? ArlecchinoActionScript.Normal);
     private bool Charge() => Execute(ArlecchinoActionScript.Charge);
 
-    private bool Check()
+    // 特化内部、TXT 显式 check 和外层指令结束检查共用。仅在实际检查启用时调用。
+    internal bool PrepareCheck()
     {
         if (Interrupted()) return false;
-        _ended = game.CheckFinished();
-        // 检查结束不追加等待。若 HUD 仍不可见，交由主循环继续读屏，不能把遮挡当成空契。
-        return !Interrupted() && game.Read().Bond.HasValue;
+        return state.NeedsAttackBeforeCheck ? Execute(ArlecchinoActionScript.BeforeCheck) : Wait(200);
+    }
+
+    // 若最新画面刚出现小幅变化，先等监控确认，不能趁候选帧未确认时打开编队。
+    internal bool CanStartCheck => !Interrupted() && (_stalled == null || game.Read().StableFrameAt > 0);
+
+    private bool Check(string reason, ArlecchinoReading? stalled = null)
+    {
+        if (Interrupted()) return false;
+        CheckReason = reason;
+        _stalled = stalled;
+        try
+        {
+            _ended = game.CheckFinished();
+            // 按 L 后才收到变化时也要撤销后续索敌。其他来源的 check 仍正常处理命中。
+            return CanStartCheck && game.Read().Bond.HasValue;
+        }
+        finally
+        {
+            _stalled = null;
+            CheckReason = null;
+        }
     }
 
     public void Run(int durationMs)
@@ -217,10 +249,6 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
             {
                 Collect();
             }
-            else if (state.RequiredAttacks > 0)
-            {
-                if (Normal()) state.RequiredAttacks--;
-            }
             else if (current.Skill == SkillCdState.Ready && game.Now >= state.NextProbe)
             {
                 Probe(current);
@@ -231,9 +259,10 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
             {
                 Burst(rescue: false);
             }
-            else if (bond > 30 && game.Now - Math.Max(current.ChangedAt, state.NormalSince) >= 1500)
+            else if (bond > 30 && current.StableFrameAt > 0 &&
+                     game.Now - Math.Max(current.ChangedAt, state.NormalSince) >= 1500)
             {
-                if (Check()) Search();
+                if (Check("契量超过 30% 且 1.5 秒未变", current)) Search();
             }
             else
             {
@@ -251,9 +280,10 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
         state.Opening = false;
         _search = start;
         game.Fast = true;
+        bool completed;
         try
         {
-            Execute(searchScript ?? ArlecchinoActionScript.Search);
+            completed = Execute(searchScript ?? ArlecchinoActionScript.Search);
         }
         finally
         {
@@ -263,14 +293,25 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
 
         if (Interrupted()) return;
         var result = game.Read();
-        if (result.Bond == null) return;
-        if (result.Increases == start.Increases)
+        // 短暂遮挡仍须立刻松键，但不要丢掉零契重击后刚出现的增契。
+        if (start.Bond == 0 && result.Bond == null)
         {
-            if (!Check()) return;
+            var until = game.Now + 250;
+            while (result.Bond == null && game.Now < until)
+            {
+                if (!Wait(10)) return;
+                result = game.Read();
+            }
+        }
+        if (result.Bond == null) return;
+        if (!result.SearchIncreasedSince(start))
+        {
+            if (!completed && !result.ChangedSince(start)) return;
+            if (!Check(result.ChangedSince(start) ? "索敌减契" : "整轮索敌未命中")) return;
             // 保留检查前和检查期间的变化，尤其是先消耗契量、随后才确认的增契。
             result = game.Read();
         }
-        if (result.ChangedSince(start))
+        if (result.SearchHitSince(start))
         {
             // 索敌中即使是满契普攻消耗，只要 check 后仍在战斗，也按武器触发处理。
             state.WeaponAt = result.Increases != start.Increases ? result.IncreasedAt : result.ChangedAt;
@@ -278,7 +319,10 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
         }
         else
         {
-            state.RequiredAttacks = 2;
+            // 落空后立即执行一个普通单元，然后重新判断收契、E、Q 等条件。
+            state.NormalSince = game.Now;
+            Normal();
+            return;
         }
         state.NormalSince = game.Now;
     }
@@ -288,7 +332,7 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
         game.Fast = true;
         try
         {
-            if (!Charge() || !Execute(ArlecchinoActionScript.Tap) || !Check()) return;
+            if (!Charge() || !Execute(ArlecchinoActionScript.Tap) || !Check("E 就绪，重击加普攻")) return;
             var result = game.Read();
             if (result.Increases != start.Increases) state.WeaponAt = result.IncreasedAt;
             // check 只能确认战斗仍在继续，零契或低契也要有契量变化才能确认命中。
@@ -308,6 +352,7 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
         var before = game.Read();
         var pressed = game.Now;
         game.Input(ElementalSkill, KeyType.KeyPress);
+        state.NeedsAttackBeforeCheck = true;
         state.NextProbe = pressed + 900;
         if (!Wait(250)) return false;
         while (game.Now - pressed < 850 && !Interrupted())
@@ -363,6 +408,7 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
             if (Interrupted() || !game.Read().QReady) return;
             var pressed = game.Now;
             game.Input(ElementalBurst, KeyType.KeyPress);
+            state.NeedsAttackBeforeCheck = true;
             // 等待动画结束和 HUD 恢复。只使用 Q 是否 Ready，不读取 Q 冷却秒数。
             if (!Wait(2050)) return;
             while (!Interrupted() && game.Now - pressed < 3300)
@@ -380,7 +426,7 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
                     }
                     else if (state.WeaponAt is not long weapon || game.Now - weapon > 14000)
                         Search();
-                    else if (Check())
+                    else if (Check("Q 后重击未增契"))
                         CastSkill();
                     state.NormalSince = game.Now;
                     return;

@@ -24,7 +24,7 @@ internal sealed class ArlecchinoActionScript
         """;
     public const string DefaultNormal = "mousedown,wait(0.01),mouseup,wait(0.3),keydown(w),wait(0.13),keyup(w),wait(0.05)";
 
-    internal readonly record struct Step(GIActions Key, KeyType Type, int WaitMs = 0);
+    internal readonly record struct Step(GIActions Key, KeyType Type, int WaitMs = 0, bool IsCharge = false);
     private readonly Step[] _steps;
     public ReadOnlySpan<Step> Steps => _steps;
 
@@ -32,6 +32,8 @@ internal sealed class ArlecchinoActionScript
     public static readonly ArlecchinoActionScript Normal = new(DefaultNormal);
     public static readonly ArlecchinoActionScript Charge = new("mousedown,wait(0.45),mouseup");
     public static readonly ArlecchinoActionScript Tap = new("mousedown,wait(0.01),mouseup,wait(0.3)");
+    // 直接点按一次，不能调用 Avatar.Attack(100)，否则会重新进入特化主循环。
+    public static readonly ArlecchinoActionScript BeforeCheck = new("mousedown,wait(0.1),mouseup,wait(0.1)");
 
     // 每场开局解析一次。整段通过校验后才能执行，错误只影响当前单元。
     public static ArlecchinoActionScript Parse(string? script, ArlecchinoActionScript fallback, Action<string> reportError)
@@ -51,6 +53,8 @@ internal sealed class ArlecchinoActionScript
         var held = new HashSet<GIActions>();
         var attacked = false;
         var waited = false;
+        var mouseDown = -1;
+        long holdMs = 0;
         foreach (var token in Regex.Split(script.ToLowerInvariant(), @"[\s,，;；]+"))
         {
             if (token.Length == 0) continue;
@@ -64,6 +68,7 @@ internal sealed class ArlecchinoActionScript
                     throw new FormatException($"第 {steps.Count + 1} 个动作「{token}」的等待时间无效，请填写秒数");
                 var ms = (int)decimal.Round(seconds * 1000, MidpointRounding.AwayFromZero);
                 steps.Add(new(default, default, ms));
+                if (mouseDown >= 0) holdMs += ms;
                 waited = true;
                 continue;
             }
@@ -81,7 +86,21 @@ internal sealed class ArlecchinoActionScript
             var down = name is "keydown" or "mousedown";
             if (down ? !held.Add(key) : !held.Remove(key))
                 throw new FormatException($"第 {steps.Count + 1} 个动作「{token}」与此前的按键状态不符");
-            if (key == NormalAttack && down) attacked = true;
+            if (key == NormalAttack)
+            {
+                if (down)
+                {
+                    attacked = true;
+                    mouseDown = steps.Count;
+                    holdMs = 0;
+                }
+                else
+                {
+                    // 索敌可能中途松键。按脚本中这次左键的计划时长区分重击与点按。
+                    steps[mouseDown] = steps[mouseDown] with { IsCharge = holdMs >= 300 };
+                    mouseDown = -1;
+                }
+            }
             steps.Add(new(key, down ? KeyDown : KeyUp));
         }
 
