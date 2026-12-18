@@ -71,6 +71,10 @@ public partial class AutoFightConfig : ObservableObject
     
     [ObservableProperty] private bool _arlecchinoAutoEnabled = false;
 
+    /// <summary>仆人特化在最后一个动作结束后、按下编队键前的等待秒数。</summary>
+    internal const double DefaultArlecchinoPreCheckDelaySeconds = 0.4;
+    [ObservableProperty] private double _arlecchinoPreCheckDelaySeconds = DefaultArlecchinoPreCheckDelaySeconds;
+
     [ObservableProperty] private string _arlecchinoSearchScript = ArlecchinoActionScript.DefaultSearch;
     [ObservableProperty] private string _arlecchinoNormalScript = ArlecchinoActionScript.DefaultNormal;
 

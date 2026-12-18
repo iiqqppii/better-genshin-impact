@@ -15,6 +15,8 @@ namespace BetterGenshinImpact.UnitTest.GameTaskTests.AutoFightTests;
 public class ArlecchinoRotationTests
 {
     private const long Start = 20000;
+    private static readonly GIActions[] ProbeInputs =
+        { NormalAttack, NormalAttack, MoveForward, NormalAttack, MoveForward };
 
     // 每次等待推进到下一帧或动作截止时间。记录真实决策层发出的按键，不启动游戏或读系统时钟。
     private sealed class Combat(bool freshFight = false, string? search = null, string? normal = null) : IArlecchinoCombat
@@ -36,6 +38,7 @@ public class ArlecchinoRotationTests
         };
         internal Func<bool>? OnCheck;
         internal Action? BeforeOpen;
+        internal int PreCheckDelayMs = 400;
         internal bool PendingFrame;
         internal string? CheckReason => _rotation.CheckReason;
         internal bool ConfirmBurst = true;
@@ -94,10 +97,10 @@ public class ArlecchinoRotationTests
         public bool CheckFinished()
         {
             Assert.Empty(_held);
-            if (!_rotation.PrepareCheck()) return false;
+            if (!_rotation.PrepareCheck(PreCheckDelayMs)) return false;
             Assert.Empty(_held);
             BeforeOpen?.Invoke();
-            if (!_rotation.CanStartCheck) return false;
+            if (!_rotation.TryStartCheck()) return false;
             Checks++;
             var before = Inputs.Count;
             var finished = OnCheck?.Invoke() ?? false;
@@ -152,9 +155,9 @@ public class ArlecchinoRotationTests
             Assert.Null(game.State.TryBeginCommand());
             Assert.Equal(new[] { MoveBackward, MoveRight, NormalAttack, NormalAttack }, game.Pressed);
             Assert.Equal(3, game.Inputs.Count(i => i.Type == KeyType.KeyUp && i.At == Start + 70));
-            Assert.Equal((Start + 70, NormalAttack, KeyType.KeyDown), game.Inputs[^2]);
-            Assert.Equal((Start + 170, NormalAttack, KeyType.KeyUp), game.Inputs.Last());
-            Assert.Equal(Start + 270, game.Now);
+            Assert.Equal((Start + 220, NormalAttack, KeyType.KeyDown), game.Inputs[^2]);
+            Assert.Equal((Start + 320, NormalAttack, KeyType.KeyUp), game.Inputs.Last());
+            Assert.Equal(Start + 720, game.Now);
             game.WaitForUpdate(100);
             game.WaitForUpdate(150);
             return finished;
@@ -162,7 +165,7 @@ public class ArlecchinoRotationTests
         game.Run();
         Assert.Equal(1, game.Checks);
         if (finished) Assert.Equal(4, game.Pressed.Length);
-        else Assert.Equal((Start + 520, ElementalSkill, KeyType.KeyPress), game.Inputs.Last());
+        else Assert.Equal((Start + 970, ElementalSkill, KeyType.KeyPress), game.Inputs.Last());
     }
 
     [Fact]
@@ -170,16 +173,16 @@ public class ArlecchinoRotationTests
     {
         var game = new Combat();
         game.State.Opening = true;
-        game.After(70, () => game.ChangeBond(-7));
-        game.After(220, () => game.ChangeBond(25));
+        game.After(220, () => game.ChangeBond(-7));
+        game.After(370, () => game.ChangeBond(25));
         game.OnCheck = () =>
         {
             game.WaitForUpdate(100);
             return false;
         };
         game.Run();
-        Assert.Equal(Start + 220, game.State.WeaponAt);
-        Assert.Equal((Start + 370, ElementalSkill, KeyType.KeyPress), game.Inputs.Last());
+        Assert.Equal(Start + 370, game.State.WeaponAt);
+        Assert.Equal((Start + 970, ElementalSkill, KeyType.KeyPress), game.Inputs.Last());
     }
 
     [Fact]
@@ -187,9 +190,9 @@ public class ArlecchinoRotationTests
     {
         var game = new Combat();
         game.State.Opening = true;
-        game.After(100, () => game.ChangeBond(-7));
-        game.After(400, () => game.Frame = game.Frame with { Red = true, QReady = true });
-        game.After(700, () => game.Stopped = true);
+        game.After(250, () => game.ChangeBond(-7));
+        game.After(1000, () => game.Frame = game.Frame with { Red = true, QReady = true });
+        game.After(1300, () => game.Stopped = true);
         game.OnCheck = () =>
         {
             game.WaitForUpdate(100);
@@ -199,7 +202,7 @@ public class ArlecchinoRotationTests
         };
         game.Run();
         Assert.Single(game.Inputs.Where(i => i.Type == KeyType.KeyPress));
-        Assert.Equal((Start + 650, ElementalBurst, KeyType.KeyPress), game.Inputs.Last());
+        Assert.Equal((Start + 1250, ElementalBurst, KeyType.KeyPress), game.Inputs.Last());
     }
 
     [Fact]
@@ -207,7 +210,7 @@ public class ArlecchinoRotationTests
     {
         var game = new Combat();
         game.State.Opening = true;
-        game.After(100, () => game.ChangeBond(-7));
+        game.After(250, () => game.ChangeBond(-7));
         game.OnCheck = () =>
         {
             game.WaitForUpdate(300);
@@ -215,7 +218,7 @@ public class ArlecchinoRotationTests
             return false;
         };
         game.Run();
-        Assert.Equal(Start + 600, game.Now);
+        Assert.Equal(Start + 1200, game.Now);
         Assert.DoesNotContain(ElementalSkill, game.Pressed);
     }
 
@@ -232,6 +235,10 @@ public class ArlecchinoRotationTests
 
     [Theory]
     [InlineData("attack")]
+    [InlineData("attack(-1)")]
+    [InlineData("attack(0.2),s(0)")]
+    [InlineData("mousedown,attack(0.2),mouseup")]
+    [InlineData("keydown(s),s(0.05),keyup(s),attack(0.2)")]
     [InlineData("wd charge")]
     [InlineData("charge(0.45)")]
     [InlineData("mousedown,wait(0.1),mouseup,check")]
@@ -249,6 +256,79 @@ public class ArlecchinoRotationTests
         var parsed = ArlecchinoActionScript.Parse(script, ArlecchinoActionScript.Normal, errors.Add);
         Assert.False(string.IsNullOrWhiteSpace(Assert.Single(errors)));
         Assert.Same(ArlecchinoActionScript.Normal, parsed);
+    }
+
+    [Fact]
+    public void TimedMovementReportsTheOriginalTokenNumberAndDoesNotChangeHeldKeys()
+    {
+        var errors = new List<string>();
+        ArlecchinoActionScript.Parse("s(0.05),attack(0.2),bad", ArlecchinoActionScript.Search, errors.Add);
+        Assert.Contains("第 3 个动作", Assert.Single(errors));
+        var game = new Combat(normal: "keydown(w),a(0.05),attack(0.2),keyup(w),d(0.03),s(0.04),w(0.01)");
+        game.Run();
+        Assert.Equal(new[] { MoveForward, MoveLeft, NormalAttack, NormalAttack, MoveRight, MoveBackward, MoveForward },
+            game.Pressed);
+        Assert.Equal((Start + 450, MoveForward, KeyType.KeyUp), game.Inputs[7]);
+        Assert.Equal(Start + 530, game.Now);
+    }
+
+    [Fact]
+    public void PastedSearchScriptMatchesDefaultAndUsesTxtAttackTiming()
+    {
+        var game = new Combat(search: ArlecchinoActionScript.DefaultSearch);
+        game.State.Opening = true;
+        game.OnCheck = () => true;
+        game.Run();
+        Assert.Equal(new long[] { 150, 600, 850, 1300, 1550, 2000, 2100, 2200, 2300, 2400,
+                2850, 3300, 3550, 4000, 4250, 4700, 4950, 5050 },
+            game.Inputs.Where(i => i.Action == NormalAttack).Select(i => i.At - Start));
+        Assert.Equal(new long[] { 1400, 2000, 2600, 2650, 2750, 3300, 3400, 4000 },
+            game.Inputs.Where(i => i.Action == MoveBackward).Select(i => i.At - Start));
+        Assert.Equal(Start + 5450, game.Now);
+        Assert.Equal(1, game.Checks);
+    }
+
+    [Theory]
+    [InlineData(2150, NormalAttack)]
+    [InlineData(2630, MoveBackward)]
+    public void SearchIncreaseInterruptsTimedCommandsAndReleasesInputsImmediately(int at, GIActions key)
+    {
+        var game = new Combat();
+        game.State.Opening = true;
+        game.After(at, () => game.ChangeBond(25));
+        game.Run();
+        Assert.Equal((Start + at, key, KeyType.KeyUp), game.Inputs[^2]);
+        Assert.Equal((Start + at, ElementalSkill, KeyType.KeyPress), game.Inputs.Last());
+        Assert.Equal(0, game.Checks);
+    }
+
+    [Theory]
+    [InlineData(0, 10, 2)]
+    [InlineData(150, 10, 2)]
+    [InlineData(0, 100, 2)]
+    [InlineData(150, 100, 1)]
+    public void OnlyACompleteSeparatedTapAfterChargeCanReplaceThePreCheckTap(int gap, int hold, int taps)
+    {
+        var pause = gap == 0 ? "" : "wait(0.15),";
+        var press = hold == 10 ? "wait(0.01)" : "wait(0.1)";
+        var game = new Combat(search: $"mousedown,wait(0.45),mouseup,{pause}mousedown,{press},mouseup");
+        game.State.Opening = true;
+        game.OnCheck = () => true;
+        game.Run();
+        Assert.Equal(1 + taps, game.Pressed.Length);
+        Assert.Equal(Start + 450 + gap + hold + (taps == 2 ? 650 : 400), game.Now);
+    }
+
+    [Fact]
+    public void InterruptedTapDuringSearchStillRequiresACompleteTapBeforeCheck()
+    {
+        var game = new Combat(search: "mousedown,wait(0.45),mouseup,wait(0.15),attack(0.2)");
+        game.State.Opening = true;
+        game.After(680, () => game.ChangeBond(-7));
+        game.OnCheck = () => true;
+        game.Run();
+        Assert.Equal(new long[] { 0, 450, 600, 680, 830, 930 }, game.Inputs.Select(i => i.At - Start));
+        Assert.Equal(Start + 1330, game.Now);
     }
 
     [Fact]
@@ -270,7 +350,7 @@ public class ArlecchinoRotationTests
         game.State.Opening = true;
         game.Frame = game.Frame with { Bond = 0, Skill = SkillCdState.Ready };
         Task<IDisposable>? movement = null;
-        game.After(100, () =>
+        game.After(250, () =>
         {
             movement = game.State.BeginDistanceReturnAsync(CancellationToken.None);
             Assert.False(movement.IsCompleted);
@@ -279,7 +359,7 @@ public class ArlecchinoRotationTests
         Assert.Equal(new[] { MoveForward, MoveRight, NormalAttack }, game.Pressed);
         Assert.Equal(new[] { NormalAttack, MoveRight, MoveForward },
             game.Inputs.Where(i => i.Type == KeyType.KeyUp).Select(i => i.Action));
-        Assert.Equal(Start + 100, game.Now);
+        Assert.Equal(Start + 250, game.Now);
         Assert.Equal(0, game.Checks);
         using (await movement!.WaitAsync(TimeSpan.FromSeconds(2)))
         {
@@ -293,11 +373,11 @@ public class ArlecchinoRotationTests
         game.Inputs.Clear();
         var resumed = game.Now;
         game.After(10, () => game.ChangeBond(-2)); // 回点结束后首帧才确认的旧变化
-        game.After(160, () => game.ChangeBond(25)); // 新一轮索敌真正命中
+        game.After(310, () => game.ChangeBond(25)); // 新一轮索敌真正命中
         game.Run();
         Assert.Equal(new[] { MoveForward, MoveRight, NormalAttack, ElementalSkill }, game.Pressed);
-        Assert.Equal(resumed + 160, game.Inputs.Last().At);
-        Assert.Equal(resumed + 160, game.State.WeaponAt);
+        Assert.Equal(resumed + 310, game.Inputs.Last().At);
+        Assert.Equal(resumed + 310, game.State.WeaponAt);
         Assert.Equal(0, game.Checks);
     }
 
@@ -334,16 +414,16 @@ public class ArlecchinoRotationTests
     {
         var game = new Combat();
         game.Frame = game.Frame with { Skill = SkillCdState.Ready };
-        game.After(300, () => game.ChangeBond(25));
         Task<IDisposable>? movement = null;
         game.OnCheck = () =>
         {
+            game.ChangeBond(25);
             movement = game.State.BeginDistanceReturnAsync(CancellationToken.None);
             Assert.False(movement.IsCompleted);
             return false;
         };
         game.Run(10000);
-        Assert.Equal(new[] { NormalAttack, NormalAttack }, game.Pressed);
+        Assert.Equal(ProbeInputs, game.Pressed);
         Assert.Equal(1, game.Checks);
         using (await movement!.WaitAsync(TimeSpan.FromSeconds(2)))
         {
@@ -351,7 +431,7 @@ public class ArlecchinoRotationTests
         }
         game.Run(10000);
         Assert.False(game.State.Returning);
-        Assert.Equal(2, game.Pressed.Length);
+        Assert.Equal(ProbeInputs, game.Pressed);
     }
 
     [Fact]
@@ -382,7 +462,7 @@ public class ArlecchinoRotationTests
         var game = new Combat(freshFight: true);
         game.Frame = game.Frame with { Bond = null, ChangedAt = 0, Skill = SkillCdState.Unknown };
         game.After(950, () => game.Frame = game.Frame with { Bond = 0, ChangedAt = game.Now, Skill = SkillCdState.Ready });
-        game.After(1590, () => game.ChangeBond(25));
+        game.After(1740, () => game.ChangeBond(25));
         game.After(2050, () => game.Stopped = true);
         game.Run(duration);
 
@@ -393,7 +473,7 @@ public class ArlecchinoRotationTests
         }, game.Pressed);
         Assert.Equal(new long[] { 0, 10, 310, 440, 490, 500, 800, 930, 980, 990, 1290, 1420, 1470 },
             game.Inputs.Take(13).Select(i => i.At - Start));
-        Assert.Equal(Start + 1590, game.State.WeaponAt);
+        Assert.Equal(Start + 1740, game.State.WeaponAt);
         Assert.Equal(0, game.State.OpeningNormalsRemaining);
         Assert.False(game.State.Opening);
     }
@@ -426,13 +506,13 @@ public class ArlecchinoRotationTests
         Assert.False(game.State.Opening);
         game.Inputs.Clear();
 
-        // 期间 E 冷却结束。下一轮 TXT 直接重击加普攻并 check。
+        // 期间 E 冷却结束。下一轮 TXT 进行重击和两轮普攻，契量未变再检查。
         game.Frame = game.Frame with { Skill = SkillCdState.Ready };
         game.OnCheck = () => true;
         var secondStart = game.Now;
         game.Run(10000);
         Assert.Equal(secondStart, game.Inputs[0].At);
-        Assert.Equal(new[] { NormalAttack, NormalAttack }, game.Pressed);
+        Assert.Equal(ProbeInputs, game.Pressed);
         Assert.Equal(2, game.Checks);
     }
 
@@ -487,9 +567,9 @@ public class ArlecchinoRotationTests
     }
 
     [Theory]
-    [InlineData(1060, 28, 160)]
-    [InlineData(1060, 10, 185)]
-    [InlineData(1112, 38, 160)] // 第一次武器增契整段都在旧框外
+    [InlineData(1060, 28, 310)]
+    [InlineData(1060, 10, 335)]
+    [InlineData(1112, 38, 310)] // 第一次武器增契整段都在旧框外
     public void CapturedBondBandInterruptsDirectionalChargeAtConfirmation(int right, int width, int expectedMs)
     {
         var game = new Combat();
@@ -508,13 +588,14 @@ public class ArlecchinoRotationTests
 
         Sample(1);
         game.After(20, () => Sample(2));
-        game.After(160, () =>
+        game.After(170, () => Sample(3)); // 方向键先按 150ms，等待期间继续采样，保持零契基线
+        game.After(310, () =>
         {
             Cv2.Rectangle(image, new Rect(right - width, 1005, width, 4), new Scalar(140, 144, 255), -1);
-            Sample(3);
+            Sample(4);
         });
-        game.After(170, () => Sample(3)); // 同一缓存帧不能充当第二次确认
-        game.After(185, () => Sample(4));
+        game.After(320, () => Sample(4)); // 同一缓存帧不能充当第二次确认
+        game.After(335, () => Sample(5));
         game.Run();
         Assert.Equal(Start + expectedMs, game.State.WeaponAt);
         Assert.Equal(0, game.Checks);
@@ -560,13 +641,13 @@ public class ArlecchinoRotationTests
         var game = new Combat();
         game.State.Opening = true;
         game.Frame = game.Frame with { Bond = 0, Skill = ready ? SkillCdState.Ready : SkillCdState.Cooldown };
-        game.After(137, () => game.ChangeBond(25));
+        game.After(287, () => game.ChangeBond(25));
         game.Run();
 
         Assert.Equal(new[] { MoveForward, MoveRight, NormalAttack, ElementalSkill }, game.Pressed);
-        Assert.All(game.Inputs.Where(i => i.Type == KeyType.KeyUp), i => Assert.Equal(Start + 137, i.At));
+        Assert.All(game.Inputs.Where(i => i.Type == KeyType.KeyUp), i => Assert.Equal(Start + 287, i.At));
         Assert.Equal(0, game.Checks);
-        Assert.Equal(Start + 137, game.State.WeaponAt);
+        Assert.Equal(Start + 287, game.State.WeaponAt);
         if (ready) Assert.Equal(game.Inputs.Last().At, game.State.PendingSkillAt);
         else Assert.Null(game.State.PendingSkillAt);
     }
@@ -596,20 +677,21 @@ public class ArlecchinoRotationTests
         game.Run();
         Assert.Equal(new[]
         {
-            MoveForward, MoveRight, NormalAttack, MoveLeft, MoveForward, NormalAttack, NormalAttack,
-            MoveLeft, MoveBackward, NormalAttack, MoveBackward, NormalAttack, NormalAttack,
-            MoveBackward, MoveRight, NormalAttack, MoveForward, NormalAttack, NormalAttack,
+            MoveForward, MoveRight, NormalAttack, MoveLeft, MoveForward, NormalAttack,
+            MoveLeft, MoveBackward, NormalAttack, NormalAttack, NormalAttack, MoveBackward,
+            MoveBackward, NormalAttack, MoveBackward, MoveRight, NormalAttack, MoveForward, NormalAttack,
+            NormalAttack, // 最后一击是重击，check 前补普攻
             NormalAttack, MoveForward
         }, game.Pressed);
         Assert.Equal(1, game.Checks);
         Assert.Null(game.State.WeaponAt);
-        var start = Start + 3630 + 200;
+        var start = Start + 4800 + 650;
         Assert.Equal(new long[] { 0, 10, 310, 440 }, game.Inputs.TakeLast(4).Select(i => i.At - start));
         Assert.Equal(490, game.Now - start);
         game.Inputs.Clear();
         game.OnCheck = () => true;
         game.Run();
-        Assert.Equal(new[] { NormalAttack, NormalAttack }, game.Pressed);
+        Assert.Equal(ProbeInputs, game.Pressed);
         Assert.Equal(2, game.Checks);
     }
 
@@ -618,9 +700,9 @@ public class ArlecchinoRotationTests
     {
         var game = new Combat();
         game.State.Opening = true;
-        game.After(120, () => game.Frame = game.Frame with { Bond = null });
+        game.After(270, () => game.Frame = game.Frame with { Bond = null });
         game.Run();
-        Assert.All(game.Inputs.Where(i => i.Type == KeyType.KeyUp), i => Assert.Equal(Start + 120, i.At));
+        Assert.All(game.Inputs.Where(i => i.Type == KeyType.KeyUp), i => Assert.Equal(Start + 270, i.At));
         Assert.Equal(0, game.Checks);
         Assert.Null(game.State.WeaponAt);
         Assert.DoesNotContain(ElementalSkill, game.Pressed);
@@ -631,10 +713,12 @@ public class ArlecchinoRotationTests
     {
         var game = new Combat();
         game.Frame = game.Frame with { Skill = SkillCdState.Ready };
-        game.After(150, () => game.ChangeBond(25));
-        game.After(600, () => game.ChangeBond(-25));
+        game.After(650, () => game.ChangeBond(25));
+        game.After(1150, () => game.ChangeBond(-25));
         game.Run();
-        Assert.Equal(Start + 150, game.State.WeaponAt);
+        Assert.Equal(0, game.Checks);
+        Assert.Equal(ProbeInputs.Append(ElementalSkill), game.Pressed);
+        Assert.Equal(Start + 650, game.State.WeaponAt);
         Assert.NotNull(game.State.PendingSkillAt);
     }
 
@@ -653,7 +737,7 @@ public class ArlecchinoRotationTests
     {
         var game = new Combat();
         game.State.Opening = true;
-        game.After(100, () => throw new OperationCanceledException());
+        game.After(250, () => throw new OperationCanceledException());
         Assert.Throws<OperationCanceledException>(() => game.Run());
         Assert.Equal(new[] { MoveForward, MoveRight, NormalAttack }, game.Pressed);
         Assert.Equal(0, game.Checks);
@@ -685,13 +769,14 @@ public class ArlecchinoRotationTests
     [Theory]
     [InlineData(-7, 10)]
     [InlineData(25, 199)]
-    [InlineData(-7, 200)]
+    [InlineData(25, 399)]
+    [InlineData(-7, 400)]
     public void NewBondChangeCancelsStallBeforeOpeningParty(double delta, int delay)
     {
         var game = new Combat();
         game.State.NormalSince = Start - 1500;
         game.Frame = game.Frame with { ChangedAt = Start - 1500 };
-        if (delay == 200) game.BeforeOpen = () => game.ChangeBond(delta);
+        if (delay == 400) game.BeforeOpen = () => game.ChangeBond(delta);
         else game.After(delay, () => game.ChangeBond(delta));
         game.Run();
         Assert.Equal(Start + delay, game.Now);
@@ -750,15 +835,60 @@ public class ArlecchinoRotationTests
         // TXT 尾检查仍然可以执行，上一击是普攻时不补按鼠标。
         var before = game.Now;
         Assert.False(game.CheckFinished());
-        Assert.Equal(before + 200, game.Now);
+        Assert.Equal(before + 400, game.Now);
         Assert.Equal(1, game.Checks);
         Assert.Equal(42, game.Pressed.Length);
     }
 
-    [Fact]
-    public void ScriptCheckAfterSkillAddsOneTapAndThenOnlyWaitsForAnotherCheck()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(125)]
+    [InlineData(400)]
+    [InlineData(850)]
+    public void ReadySkillMissCompletesBothDefaultNormalsBeforeCheckWithoutAnExtraTap(int preCheckDelayMs)
+    {
+        var game = new Combat { PreCheckDelayMs = preCheckDelayMs };
+        game.Frame = game.Frame with { Skill = SkillCdState.Ready };
+        game.OnCheck = () =>
+        {
+            Assert.Equal("E 就绪，重击和两次普攻后契量未变", game.CheckReason);
+            Assert.False(game.State.NeedsAttackBeforeCheck);
+            Assert.Equal(Start + 450 + 100 + 2 * 490 + preCheckDelayMs, game.Now);
+            return true;
+        };
+        game.Run(10000);
+        Assert.Equal(ProbeInputs, game.Pressed);
+        Assert.Equal(new long[] { 0, 450, 550, 560, 860, 990, 1040, 1050, 1350, 1480 },
+            game.Inputs.Select(i => i.At - Start));
+        Assert.Equal(1, game.Checks);
+    }
+
+    [Theory]
+    [InlineData(500, 450, 1)] // 重击松开，尚未开始普攻
+    [InlineData(555, 555, 2)] // 第一次普攻按下期间
+    [InlineData(1020, 990, 3)] // 两个单元之间
+    [InlineData(1045, 1045, 4)] // 第二次普攻按下期间
+    public void StoppingReadySkillComboReleasesMouseAndSkipsCheck(int stop, int lastRelease, int downs)
     {
         var game = new Combat();
+        game.Frame = game.Frame with { Skill = SkillCdState.Ready };
+        game.After(stop, () => game.Stopped = true);
+        game.Run();
+        Assert.Equal(Start + stop, game.Now);
+        var lastKey = downs == 3 ? MoveForward : NormalAttack;
+        Assert.Equal((Start + lastRelease, lastKey, KeyType.KeyUp), game.Inputs.Last());
+        Assert.Equal(downs, game.Pressed.Length);
+        Assert.Equal(0, game.Checks);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(125)]
+    [InlineData(400)]
+    [InlineData(850)]
+    public void ScriptCheckAfterSkillAddsOneTapAndThenOnlyWaitsForAnotherCheck(int preCheckDelayMs)
+    {
+        var game = new Combat { PreCheckDelayMs = preCheckDelayMs };
         game.State.Opening = true;
         game.Frame = game.Frame with { Skill = SkillCdState.Ready };
         game.After(180, () => game.ChangeBond(25));
@@ -767,11 +897,11 @@ public class ArlecchinoRotationTests
         game.Inputs.Clear();
         var before = game.Now;
         game.CheckFinished();
-        Assert.Equal(before + 200, game.Now);
-        Assert.Equal((before, NormalAttack, KeyType.KeyDown), game.Inputs[0]);
-        Assert.Equal((before + 100, NormalAttack, KeyType.KeyUp), game.Inputs[1]);
+        Assert.Equal(before + 250 + preCheckDelayMs, game.Now);
+        Assert.Equal((before + 150, NormalAttack, KeyType.KeyDown), game.Inputs[0]);
+        Assert.Equal((before + 250, NormalAttack, KeyType.KeyUp), game.Inputs[1]);
         game.CheckFinished();
-        Assert.Equal(before + 400, game.Now);
+        Assert.Equal(before + 250 + 2 * preCheckDelayMs, game.Now);
         Assert.Equal(2, game.Inputs.Count);
         Assert.Equal(2, game.Checks);
     }
@@ -781,46 +911,158 @@ public class ArlecchinoRotationTests
     {
         var game = new Combat(search: "mousedown,wait(0.45),mouseup");
         game.State.Opening = true;
-        game.After(500, () => game.Stopped = true);
+        game.After(650, () => game.Stopped = true);
         game.Run();
-        Assert.Equal((Start + 450, NormalAttack, KeyType.KeyDown), game.Inputs[^2]);
-        Assert.Equal((Start + 500, NormalAttack, KeyType.KeyUp), game.Inputs.Last());
+        Assert.Equal((Start + 600, NormalAttack, KeyType.KeyDown), game.Inputs[^2]);
+        Assert.Equal((Start + 650, NormalAttack, KeyType.KeyUp), game.Inputs.Last());
         Assert.Equal(0, game.Checks);
     }
 
     [Theory]
-    [InlineData(100, -7, false, true)]
-    [InlineData(100, 25, false, true)]
-    [InlineData(100, 25, true, false)]
-    [InlineData(0, 25, false, true)]
-    [InlineData(0, 0, true, false)]
-    [InlineData(0, 0, false, false)]
-    [InlineData(29, 0, false, false)]
-    [InlineData(30, 0, false, false)]
-    [InlineData(31, 0, false, false)]
-    [InlineData(200, 0, false, false)]
-    public void ReadySkillProbesWithChargeAndTapAndObservesHitsDuringCheck(
-        double bond, double delta, bool finished, bool casts)
+    [InlineData(0, 175, 450)]
+    [InlineData(100, 450, 450)]
+    [InlineData(100, 520, 550)]
+    public void ChargeIncreaseCastsImmediatelyWithoutNormalsOrCheck(double bond, int hit, int cast)
     {
         var game = new Combat();
-        game.Frame = game.Frame with { Skill = SkillCdState.Ready, Bond = bond };
+        game.Frame = game.Frame with { Skill = SkillCdState.Ready, Bond = bond, Increases = 7, Decreases = 5 };
+        game.After(hit, () => game.ChangeBond(25));
+        game.Run();
+        Assert.Equal(new[] { NormalAttack, ElementalSkill }, game.Pressed);
+        Assert.Equal((Start + 450, NormalAttack, KeyType.KeyUp), game.Inputs[1]);
+        Assert.Equal(Start + hit, game.State.WeaponAt);
+        Assert.Equal(Start + cast, game.State.PendingSkillAt);
+        Assert.Equal(0, game.Checks);
+    }
+
+    [Theory]
+    [InlineData(300)] // 重击阶段只有减契，仍打完两轮普攻
+    [InlineData(580)] // 第一轮减契
+    [InlineData(785)] // 第二轮减契
+    public void ReadySkillDecreaseUsesTwoCompleteConfiguredNormalsAndSkipsCheck(int hit)
+    {
+        var game = new Combat(normal: "keydown(a),mousedown,wait(0.08),mouseup,wait(0.1),keyup(a)");
+        game.Frame = game.Frame with { Skill = SkillCdState.Ready, Increases = 3, Decreases = 9 };
+        game.State.WeaponAt = Start - 2000;
+        game.After(hit, () => game.ChangeBond(-7));
+        game.Run();
+        Assert.Equal(new[] { NormalAttack, MoveLeft, NormalAttack, MoveLeft, NormalAttack, ElementalSkill },
+            game.Pressed);
+        Assert.Equal(Start + 550 + 2 * 180, game.State.PendingSkillAt);
+        Assert.Equal(Start - 2000, game.State.WeaponAt);
+        Assert.Equal(0, game.Checks);
+    }
+
+    [Theory]
+    [InlineData(-7)]
+    [InlineData(25)]
+    public void LateHitWhilePreparingProbeCheckCastsWithoutOpeningParty(int delta)
+    {
+        var game = new Combat();
+        game.Frame = game.Frame with { Skill = SkillCdState.Ready };
+        game.After(1700, () => game.ChangeBond(delta));
+        game.Run();
+        Assert.Equal(0, game.Checks);
+        Assert.Equal(ProbeInputs.Append(ElementalSkill), game.Pressed);
+        Assert.Equal(Start + 1700, game.State.PendingSkillAt);
+        Assert.Equal(delta > 0 ? Start + 1700 : (long?)null, game.State.WeaponAt);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(400)]
+    public void ConfirmedDecreaseAtPartyKeyCancelsProbeCheck(int preCheckDelayMs)
+    {
+        var game = new Combat { PreCheckDelayMs = preCheckDelayMs };
+        game.Frame = game.Frame with { Skill = SkillCdState.Ready };
+        game.BeforeOpen = () => game.ChangeBond(-7);
+        game.Run();
+        Assert.Equal(0, game.Checks);
+        Assert.Equal(Start + 1530 + preCheckDelayMs, game.State.PendingSkillAt);
+        Assert.Equal(ProbeInputs.Append(ElementalSkill), game.Pressed);
+        Assert.Null(game.State.WeaponAt);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OncePartyIsOpenProbeUsesCheckResultAndSearchHasAFreshBaseline(bool finished)
+    {
+        var game = new Combat(search: "keydown(a),mousedown,wait(0.45),mouseup,keyup(a)");
+        game.Frame = game.Frame with { Skill = SkillCdState.Ready };
         game.OnCheck = () =>
         {
-            if (delta != 0) game.ChangeBond(delta);
+            Assert.Equal(1, game.Checks);
+            game.ChangeBond(25);
+            game.After(180, () => game.ChangeBond(25));
             return finished;
         };
         game.Run();
-        Assert.Equal(new[] { NormalAttack, NormalAttack }, game.Pressed.Take(2));
-        Assert.Equal(casts, game.Pressed.Contains(ElementalSkill));
-        if (!finished && !casts)
+        Assert.Equal(1, game.Checks);
+        if (finished)
         {
-            Assert.Equal(new[] { MoveForward, MoveRight, NormalAttack }, game.Pressed.Skip(2).Take(3));
+            Assert.Equal(ProbeInputs, game.Pressed);
             Assert.Null(game.State.WeaponAt);
         }
-        else Assert.Equal(1, game.Checks);
-        if (finished) Assert.Equal(2, game.Pressed.Length);
-        if (casts && delta > 0) Assert.NotNull(game.State.WeaponAt);
-        if (delta < 0) Assert.Null(game.State.WeaponAt);
+        else
+        {
+            Assert.Equal(ProbeInputs.Concat(new[] { MoveLeft, NormalAttack, ElementalSkill }), game.Pressed);
+            Assert.Equal(Start + 1930 + 180, game.State.WeaponAt);
+        }
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(0, false)]
+    [InlineData(29, false)]
+    [InlineData(30, false)]
+    [InlineData(31, false)]
+    [InlineData(200, false)]
+    public void UnchangedProbeExitsOrSearchesAtAnyBond(double bond, bool finished)
+    {
+        var game = new Combat();
+        game.Frame = game.Frame with { Skill = SkillCdState.Ready, Bond = bond };
+        game.OnCheck = () => finished;
+        game.Run();
+        Assert.Equal(ProbeInputs, game.Pressed.Take(ProbeInputs.Length));
+        Assert.DoesNotContain(ElementalSkill, game.Pressed);
+        if (finished)
+        {
+            Assert.Equal(1, game.Checks);
+            Assert.Equal(ProbeInputs, game.Pressed);
+        }
+        else
+        {
+            Assert.Equal(new[] { MoveForward, MoveRight, NormalAttack }, game.Pressed.Skip(ProbeInputs.Length).Take(3));
+            Assert.Equal(2, game.Checks); // 第二次来自整轮索敌落空
+        }
+        Assert.Null(game.State.WeaponAt);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void HiddenHudAfterProbeResumesSearchBeforeAnotherProbeEvenAcrossTxtSegments(bool nextSegment)
+    {
+        var game = new Combat(search: "keydown(a),mousedown,wait(0.45),mouseup,keyup(a)");
+        game.Frame = game.Frame with { Skill = SkillCdState.Ready, Bond = 0 };
+        game.OnCheck = () =>
+        {
+            Assert.Equal(1, game.Checks);
+            game.Frame = game.Frame with { HudHidden = true, Bond = null };
+            game.After(540, () => game.Frame = game.Frame with { HudHidden = false, Bond = 0, ChangedAt = game.Now });
+            game.After(670, () => game.ChangeBond(25));
+            return false;
+        };
+        game.Run(nextSegment ? 1000 : 2600);
+        if (nextSegment)
+        {
+            Assert.Equal(ProbeInputs, game.Pressed);
+            game.Run(670);
+        }
+        Assert.Equal(ProbeInputs.Concat(new[] { MoveLeft, NormalAttack, ElementalSkill }), game.Pressed);
+        Assert.Equal(1, game.Checks);
+        Assert.Equal(game.Inputs.Last().At, game.State.WeaponAt);
     }
 
     [Fact]
@@ -837,14 +1079,14 @@ public class ArlecchinoRotationTests
         game.Inputs.Clear();
         game.OnCheck = () =>
         {
-            // 重击加普攻未命中，重新索敌时才触发武器特效。
-            game.After(120, () => game.ChangeBond(25));
+            // 重击和两次普攻未命中，重新索敌时才触发武器特效。
+            game.After(270, () => game.ChangeBond(25));
             return false;
         };
         game.Run();
 
         Assert.Equal(2, game.Checks);
-        Assert.Equal(new[] { NormalAttack, NormalAttack, MoveForward, MoveRight, NormalAttack, ElementalSkill }, game.Pressed);
+        Assert.Equal(ProbeInputs.Concat(new[] { MoveForward, MoveRight, NormalAttack, ElementalSkill }), game.Pressed);
         Assert.Equal(game.State.WeaponAt, game.State.PendingSkillAt);
         Assert.Equal(game.Inputs.Last().At, game.State.WeaponAt);
     }
@@ -905,8 +1147,8 @@ public class ArlecchinoRotationTests
         var game = new Combat();
         game.State.Opening = true;
         game.Frame = game.Frame with { Skill = ready ? SkillCdState.Ready : SkillCdState.Cooldown };
-        game.After(100, () => game.Frame = game.Frame with { Red = true, QReady = true });
-        game.After(ready ? 2900 : 2300, () => game.ChangeBond(25));
+        game.After(250, () => game.Frame = game.Frame with { Red = true, QReady = true });
+        game.After(ready ? 3050 : 2450, () => game.ChangeBond(25));
         game.Run();
         var expected = new List<GIActions> { MoveForward, MoveRight, NormalAttack };
         if (ready) expected.Add(ElementalSkill);

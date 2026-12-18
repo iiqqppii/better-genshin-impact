@@ -2603,7 +2603,7 @@ public class AutoFightTask : ISoloTask
             try
             {
                 ct.ThrowIfCancellationRequested();
-                if (!strategy.PrepareCheck())
+                if (!strategy.PrepareCheck(_taskParam.ArlecchinoPreCheckDelayMs))
                 {
                     _totolyFlag = false;
                     return FightEndTotoly;
@@ -2712,7 +2712,7 @@ public class AutoFightTask : ISoloTask
             
             if (strategy != null && i == 0)
             {
-                if (!strategy.CanStartCheck)
+                if (!strategy.TryStartCheck())
                 {
                     _totolyFlag = false;
                     return FightEndTotoly;
@@ -2722,7 +2722,6 @@ public class AutoFightTask : ISoloTask
             InputHub.Foreground.SimulateAction(GIActions.OpenPartySetupScreen);
             await Delay(detectDelayTime, _ct);
 
-            // await Delay(80, _ct);
             using var ra = CaptureToRectArea();
             InputHub.Foreground.SimulateAction(GIActions.Drop);
 
@@ -2747,7 +2746,8 @@ public class AutoFightTask : ISoloTask
                                 pixelValue2.Item0));
             }
 
-            var aa = AutoFightSkill.MedicinalCdAsync(Logger, true, 1, ct).Result;
+            // 仆人特化用取消编队前的同一帧判断读条和血量数字，避免把取消后恢复的 HUD 当成检查失败。
+            var aa = await AutoFightSkill.MedicinalCdAsync(Logger, true, 1, ct, arlecchinoCheck ? ra : null);
             
             if (!paiMon2 && !aa)
             {

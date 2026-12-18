@@ -98,6 +98,7 @@ public class AutoFightParam : BaseTaskParam
     public bool ArlecchinoBurstLowHpGateEnabled { get; set; } = false;
     public bool EmilieTxtSkillOnceEnabled { get; set; }
     public bool ArlecchinoAutoEnabled { get; set; } = false;
+    public int ArlecchinoPreCheckDelayMs { get; private set; }
     public string ArlecchinoSearchScript { get; set; } = ArlecchinoActionScript.DefaultSearch;
     public string ArlecchinoNormalScript { get; set; } = ArlecchinoActionScript.DefaultNormal;
     public double ChascaBulletThreshold { get; set; } = 0.8;
@@ -193,6 +194,10 @@ public class AutoFightParam : BaseTaskParam
         ArlecchinoBurstLowHpGateEnabled = autoFightConfig.ArlecchinoBurstLowHpGateEnabled;
         EmilieTxtSkillOnceEnabled = autoFightConfig.EmilieTxtSkillOnceEnabled;
         ArlecchinoAutoEnabled = autoFightConfig.ArlecchinoAutoEnabled;
+        var preCheckSeconds = autoFightConfig.ArlecchinoPreCheckDelaySeconds;
+        if (!double.IsFinite(preCheckSeconds) || preCheckSeconds > int.MaxValue / 1000d)
+            preCheckSeconds = AutoFightConfig.DefaultArlecchinoPreCheckDelaySeconds;
+        ArlecchinoPreCheckDelayMs = (int)System.Math.Round(System.Math.Max(0, preCheckSeconds) * 1000);
         ArlecchinoSearchScript = autoFightConfig.ArlecchinoSearchScript;
         ArlecchinoNormalScript = autoFightConfig.ArlecchinoNormalScript;
         ChascaBulletThreshold = autoFightConfig.ChascaBulletThreshold;

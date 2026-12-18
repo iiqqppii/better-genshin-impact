@@ -1,4 +1,7 @@
 {
+  "按下编队键前的等待时间（秒）": "Attesa prima di premere il tasto di configurazione della squadra (secondi)",
+  "设为 0 可跳过这段等待。按键后到截图的时间由「按键触发后检查延时」决定。": "Imposta 0 per saltare questa attesa. «Ritardo verifica dopo pressione tasto» regola il tempo tra la pressione del tasto e la cattura dello schermo.",
+  "支持 mousedown、mouseup、wait(秒)、attack(秒)、keydown(w)、keyup(w) 和 w(秒)。方向键可用 WASD，动作用逗号、空格或换行分隔。": "Usa mousedown, mouseup, wait(secondi), attack(secondi), keydown(w), keyup(w) o w(secondi). Per muoverti usa W, A, S o D. Separa le azioni con virgole, spazi o a capo.",
   "指定的一条龙配置不存在": "La configurazione One Dragon specificata non esiste",
   "(下方地图选择会影响路径录制所在的独立地图)": "(La selezione della mappa in basso influisce sulla mappa indipendente usata per la registrazione del percorso)",
   "(实验性功能) 战斗时按下方设置的间隔尝试靠近或旋转寻找敌人。": "(Sperimentale) Durante il combattimento, prova ad avvicinarti o a ruotare per trovare i nemici all'intervallo configurato di seguito.",
