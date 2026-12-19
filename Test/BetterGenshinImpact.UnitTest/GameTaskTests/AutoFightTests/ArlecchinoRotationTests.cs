@@ -97,6 +97,8 @@ public class ArlecchinoRotationTests
         public bool CheckFinished()
         {
             Assert.Empty(_held);
+            using var check = _rotation.TryBeginCheck();
+            if (check == null) return false;
             if (!_rotation.PrepareCheck(PreCheckDelayMs)) return false;
             Assert.Empty(_held);
             BeforeOpen?.Invoke();
@@ -108,11 +110,15 @@ public class ArlecchinoRotationTests
             return finished;
         }
 
+        internal void SkipTxtAction() => _rotation.BeginTxtAction();
+        internal bool NeedsEndCheck => _rotation.NeedsEndCheck;
+
         internal void Run(int duration = 0, int collect = 60, int threshold = 5)
         {
             using var input = State.TryBeginCommand();
             Assert.NotNull(input);
             _rotation = new ArlecchinoRotation(this, State, collect, threshold, _search, _normal);
+            _rotation.BeginTxtAction();
             try { _rotation.Run(duration); }
             finally
             {
@@ -833,6 +839,7 @@ public class ArlecchinoRotationTests
         Assert.Equal(21, game.Pressed.Count(key => key == NormalAttack));
         Assert.Equal(Start + 21 * 490, game.Now);
         // TXT 尾检查仍然可以执行，上一击是普攻时不补按鼠标。
+        Assert.True(game.NeedsEndCheck);
         var before = game.Now;
         Assert.False(game.CheckFinished());
         Assert.Equal(before + 400, game.Now);
@@ -886,7 +893,7 @@ public class ArlecchinoRotationTests
     [InlineData(125)]
     [InlineData(400)]
     [InlineData(850)]
-    public void ScriptCheckAfterSkillAddsOneTapAndThenOnlyWaitsForAnotherCheck(int preCheckDelayMs)
+    public void ScriptCheckAfterSkillTapsOnceAndMergesRepeatedRequests(int preCheckDelayMs)
     {
         var game = new Combat { PreCheckDelayMs = preCheckDelayMs };
         game.State.Opening = true;
@@ -901,9 +908,125 @@ public class ArlecchinoRotationTests
         Assert.Equal((before + 150, NormalAttack, KeyType.KeyDown), game.Inputs[0]);
         Assert.Equal((before + 250, NormalAttack, KeyType.KeyUp), game.Inputs[1]);
         game.CheckFinished();
-        Assert.Equal(before + 250 + 2 * preCheckDelayMs, game.Now);
+        Assert.Equal(before + 250 + preCheckDelayMs, game.Now);
+        Assert.Equal(1, game.Checks);
+        game.WaitForUpdate(1500);
+        game.CheckFinished();
+        Assert.Equal(before + 1750 + 2 * preCheckDelayMs, game.Now);
         Assert.Equal(2, game.Inputs.Count);
         Assert.Equal(2, game.Checks);
+    }
+
+    [Fact]
+    public void NoEnemySearchNearTenSecondBoundaryDoesNotTriggerAnotherTxtCheck()
+    {
+        var game = new Combat(freshFight: true);
+        game.Frame = game.Frame with { Bond = 0, Skill = SkillCdState.Ready };
+        var reasons = new List<string?>();
+        game.OnCheck = () =>
+        {
+            reasons.Add(game.CheckReason);
+            game.WaitForUpdate(400);
+            return false;
+        };
+        game.Run(10000);
+        Assert.True(game.Now >= Start + 10000);
+        Assert.Equal(new[] { "整轮索敌未命中", "E 就绪，重击和两次普攻后契量未变", "整轮索敌未命中" }, reasons);
+        Assert.False(game.NeedsEndCheck);
+        Assert.DoesNotContain(ElementalSkill, game.Pressed);
+    }
+
+    [Fact]
+    public void EarlierSearchCheckCoversSameAttackButNotNextTenSecondSegment()
+    {
+        var game = new Combat(freshFight: true);
+        game.Frame = game.Frame with { Bond = 0, QReady = false };
+        game.Run(10000);
+        Assert.Equal(1, game.Checks);
+        Assert.True(game.Now >= game.State.NextCheckAt);
+        Assert.False(game.NeedsEndCheck);
+        game.Run(10000);
+        Assert.True(game.NeedsEndCheck);
+        Assert.False(game.CheckFinished());
+        Assert.Equal(2, game.Checks);
+    }
+
+    [Fact]
+    public void SkippedOrInterruptedAttacksCannotReusePreviousCompletedSegment()
+    {
+        var game = new Combat();
+        game.Frame = game.Frame with { Bond = 0, QReady = false };
+        game.Run(10000);
+        Assert.True(game.NeedsEndCheck);
+        for (var i = 0; i < 10; i++)
+        {
+            game.SkipTxtAction(); // 出战确认失败，未进入 Run
+            Assert.False(game.NeedsEndCheck);
+            game.WaitForUpdate(30);
+        }
+        game.After(350, () => game.Stopped = true);
+        game.Run(10000);
+        Assert.False(game.NeedsEndCheck);
+        Assert.Equal(0, game.Checks);
+        Assert.Equal(KeyType.KeyUp, game.Inputs.Last().Type);
+    }
+
+    [Fact]
+    public void MissingHudForWholeAttackDoesNotCountAsAnAction()
+    {
+        var game = new Combat();
+        game.Frame = game.Frame with { Bond = null, HudHidden = true };
+        game.Run(10000);
+        Assert.Empty(game.Inputs);
+        Assert.False(game.NeedsEndCheck);
+    }
+
+    [Fact]
+    public void HudDisappearingBeforeDeadlineSuppressesEndCheckDespitePreviousAttack()
+    {
+        var game = new Combat();
+        game.Frame = game.Frame with { Bond = 0 };
+        game.After(850, () => game.Frame = game.Frame with { Bond = null, HudHidden = true });
+        game.Run(10000);
+        Assert.Contains(NormalAttack, game.Pressed);
+        Assert.False(game.NeedsEndCheck);
+    }
+
+    [Fact]
+    public void CheckCannotReenterAndIntervalStartsAtCompletionEvenAcrossTxtSegments()
+    {
+        var game = new Combat { PreCheckDelayMs = 0 };
+        game.Frame = game.Frame with { Bond = 0 };
+        game.Run();
+        game.OnCheck = () =>
+        {
+            Assert.Equal(1, game.Checks);
+            game.WaitForUpdate(2000);
+            game.CheckFinished();
+            return false;
+        };
+        game.CheckFinished();
+        game.OnCheck = null;
+        game.Run(); // 下一条 TXT 指令与上一条共用本场战斗的防重时间
+        game.WaitForUpdate(1009);
+        game.CheckFinished();
+        Assert.Equal(1, game.Checks);
+        game.WaitForUpdate(1);
+        game.CheckFinished();
+        Assert.Equal(2, game.Checks);
+    }
+
+    [Fact]
+    public void CancelledCheckBeforePartyKeyDoesNotBlockNextCheck()
+    {
+        var game = new Combat { PreCheckDelayMs = 0 };
+        game.Frame = game.Frame with { Skill = SkillCdState.Ready };
+        game.BeforeOpen = () => game.ChangeBond(-7);
+        game.Run();
+        Assert.Equal(0, game.Checks);
+        game.BeforeOpen = null;
+        game.CheckFinished();
+        Assert.Equal(1, game.Checks);
     }
 
     [Fact]

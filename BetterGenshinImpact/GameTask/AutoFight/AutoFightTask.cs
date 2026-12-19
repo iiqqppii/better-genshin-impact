@@ -1591,7 +1591,7 @@ public class AutoFightTask : ISoloTask
                             }
                             else
                             {
-                                fightEndFlag = await CheckFightFinish(delayTime, detectDelayTime, cts2.Token, avatar, autoArlecchino);
+                                fightEndFlag = await CheckFightFinish(delayTime, detectDelayTime, cts2.Token, avatar, autoArlecchino, "TXT 放 Q 前检查");
                             }
                         }
                         #endregion
@@ -1627,6 +1627,7 @@ public class AutoFightTask : ISoloTask
                         if (arlecchinoAction)
                         {
                             // TXT 已明确指定仆人。直接使用队伍中的角色，避免沿用前一份脚本的“当前角色”。
+                            avatar.ArlecchinoStrategy?.BeginTxtAction();
                             if (!avatar.TrySwitch(15)) continue;
                             command.Execute(avatar);
                         }
@@ -1649,6 +1650,11 @@ public class AutoFightTask : ISoloTask
                             // 先让回点取得控制权。恢复同一条指令时，以新一帧契量重新索敌。
                             i--;
                             continue;
+                        }
+                        if (arlecchinoAction && avatar.ArlecchinoStrategy is { ActionCompleted: false })
+                        {
+                            // 出战尚未确认或中途离场时，等待下一帧，不能把空跑当成一整段 attack。
+                            await Task.Delay(30, cts2.Token);
                         }
                         //统计战斗人次
                         if (i == combatCommands.Count - 1 || command.Name != combatCommands[i + 1].Name)
@@ -1689,13 +1695,16 @@ public class AutoFightTask : ISoloTask
                             }
                             else
                             {
-                                fightEndFlag = await CheckFightFinish(delayTime, detectDelayTime, cts2.Token, avatar, autoArlecchino);
+                                fightEndFlag = await CheckFightFinish(delayTime, detectDelayTime, cts2.Token, avatar, autoArlecchino, "TXT 显式 check");
                             }
                         }
                         #endregion
 
                         lastFightName = command.Name;
-                        if (!fightEndFlag && _taskParam is { FightFinishDetectEnabled: true })
+                        // TXT 末条 check 只执行一次。特化攻击段未完成或段内已检查时不再补检。
+                        var allowEndCheck = !autoArlecchino || (command.Method != Method.Check &&
+                            (!arlecchinoAction || avatar.ArlecchinoStrategy?.NeedsEndCheck == true));
+                        if (allowEndCheck && !fightEndFlag && _taskParam is { FightFinishDetectEnabled: true })
                         {
                             //处于最后一个位置，或者当前执行人和下一个人名字不一样的情况，满足一定条件(开启快速检查，并且检查时间大于0或人名存在配置)检查战斗
                             if (i == combatCommands.Count - 1
@@ -1750,7 +1759,8 @@ public class AutoFightTask : ISoloTask
                                 }
                                 else
                                 {
-                                    fightEndFlag = await CheckFightFinish(delayTime, detectDelayTime, cts2.Token, avatar, autoArlecchino);
+                                    fightEndFlag = await CheckFightFinish(delayTime, detectDelayTime, cts2.Token, avatar, autoArlecchino,
+                                        i == combatCommands.Count - 1 ? "TXT 脚本末尾自动检查" : "TXT 切换角色前快速检查");
                                 }
                                 
                             }
@@ -2564,7 +2574,8 @@ public class AutoFightTask : ISoloTask
         }, recoveryCts.Token);
     }
 
-    public async Task<bool> CheckFightFinish(int delayTime = 1500, int detectDelayTime = 450,CancellationToken ct = default,Avatar? avatar = null, bool arlecchinoCheck = false)
+    public async Task<bool> CheckFightFinish(int delayTime = 1500, int detectDelayTime = 450,CancellationToken ct = default,Avatar? avatar = null,
+        bool arlecchinoCheck = false, string? arlecchinoReason = null)
     {
         if (_totolyFlag || _fightDurationExceeded)
         {
@@ -2596,8 +2607,10 @@ public class AutoFightTask : ISoloTask
             return true;
         }
         
-        _totolyFlag = true;
         var strategy = arlecchinoCheck ? avatar?.ArlecchinoStrategy : null;
+        using var check = strategy?.TryBeginCheck();
+        if (strategy != null && check == null) return FightEndTotoly;
+        _totolyFlag = true;
         if (strategy != null)
         {
             try
@@ -2717,7 +2730,7 @@ public class AutoFightTask : ISoloTask
                     _totolyFlag = false;
                     return FightEndTotoly;
                 }
-                Logger.LogInformation("仆人特化 check 触发原因：{Reason}", strategy.CheckReason ?? "TXT 指令检查");
+                Logger.LogInformation("仆人特化 check 触发原因：{Reason}", strategy.CheckReason ?? arlecchinoReason);
             }
             InputHub.Foreground.SimulateAction(GIActions.OpenPartySetupScreen);
             await Delay(detectDelayTime, _ct);
@@ -2727,8 +2740,9 @@ public class AutoFightTask : ISoloTask
 
             Vec3b pixelValue2;
             var paiMon2 = false;
-            if ((_taskParam.FinishDetectConfig.EndModel && _taskParam.FinishDetectConfig.RotateFindEnemyEnabled) ||
-                _taskParam.FinishDetectConfig.PaimonEndModel)
+            var paimonMode = (_taskParam.FinishDetectConfig.EndModel && _taskParam.FinishDetectConfig.RotateFindEnemyEnabled)
+                             || _taskParam.FinishDetectConfig.PaimonEndModel;
+            if (paimonMode)
             {
                 pixelValue2 = ra.SrcMat.At<Vec3b>(32, 67); //派蒙
                 paiMon2 = arlecchinoCheck ? ArlecchinoMonitor.HudVisible(ra) : (Math.Abs(pixelValue2[0] - 143) <= 10 &&
@@ -2819,7 +2833,13 @@ public class AutoFightTask : ISoloTask
                 return true;
             }
 
-            if ((_taskParam.RotaryFactor != 1 && !_taskParam.FinishDetectConfig.EndModel))
+            if (strategy != null)
+            {
+                Logger.LogInformation("仆人特化 check 未判定结束，按键后等待 {Delay}ms，{Indicator}，血量数字{Health}",
+                    detectDelayTime, paimonMode ? (paiMon2 ? "派蒙可见" : "派蒙不可见") : (paiMon2 ? "未识别到编队读条" : "识别到编队读条"),
+                    aa ? "可见" : "不可见");
+            }
+            else if ((_taskParam.RotaryFactor != 1 && !_taskParam.FinishDetectConfig.EndModel))
                 Logger.LogInformation("{t}：未识别到战斗结束",
                     _taskParam.FinishDetectConfig.EndModel && _taskParam.FinishDetectConfig.RotateFindEnemyEnabled
                         ? "快速模式"

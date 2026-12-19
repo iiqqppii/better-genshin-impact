@@ -55,6 +55,7 @@ internal sealed class ArlecchinoFightState
     public long NextBurst;
     public long NextProbe;
     public bool NeedsAttackBeforeCheck;
+    public long NextCheckAt;
 
     // 等待可读画面后直接索敌，跨 TXT 指令保留，不重做开场三次普攻。
     public void QueueSearch()
@@ -112,7 +113,21 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
     private ArlecchinoReading? _probeBeforeCheck;
     private bool _saving;
     private bool _ended;
+    private bool _acted;
+    private bool _checkedDuringAction;
+    private const int CheckIntervalMs = 1500;
+    private CheckScope? _check;
     internal string? CheckReason { get; private set; }
+    internal bool ActionCompleted { get; private set; }
+    internal bool NeedsEndCheck => ActionCompleted && !_checkedDuringAction;
+
+    // 必须在执行 TXT 指令前重置。切人或出战确认失败时，可能根本没有进入 Run。
+    internal void BeginTxtAction()
+    {
+        _acted = false;
+        _checkedDuringAction = false;
+        ActionCompleted = false;
+    }
 
     // 仅开场普攻允许在确认出战、尚未取得第一份稳定契量时操作。HUD 消失仍要松键。
     private bool CanHold(ArlecchinoReading frame) => frame.Bond.HasValue ||
@@ -152,6 +167,7 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
         game.Input(key, KeyType.KeyDown);
         if (key == NormalAttack)
         {
+            _acted = true;
             if (charge) state.NeedsAttackBeforeCheck = true;
             // 刚松开重击就按下的点击，游戏有可能把它和上一次按键合并。
             _tapStarted = !charge && (_lastMouseUp == null || game.Now - _lastMouseUp >= 100) ? game.Now : null;
@@ -223,6 +239,30 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
     private bool Charge() => Execute(ArlecchinoActionScript.Charge);
     private bool TapBeforeCheck() => Wait(150) && Tap();
 
+    // 一次检查包含补普攻、按 L、识别和 BGI 可选的派蒙二次确认。
+    // 仅在实际按过 L 后合并短时间内的重复请求，不延长按键前后配置的等待。
+    internal sealed class CheckScope(ArlecchinoRotation owner) : IDisposable
+    {
+        internal bool Opened;
+
+        public void Dispose() => owner.EndCheck(this);
+    }
+
+    private void EndCheck(CheckScope check)
+    {
+        if (check.Opened) state.NextCheckAt = game.Now + CheckIntervalMs;
+        Interlocked.Exchange(ref _check, null);
+    }
+
+    internal CheckScope? TryBeginCheck()
+    {
+        var check = new CheckScope(this);
+        if (Interlocked.CompareExchange(ref _check, check, null) != null) return null;
+        if (game.Now >= state.NextCheckAt) return check;
+        check.Dispose();
+        return null;
+    }
+
     // 特化内部、TXT 显式 check 和外层指令结束检查共用。仅在实际检查启用时调用。
     internal bool PrepareCheck(int preCheckDelayMs)
     {
@@ -235,7 +275,9 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
 
     internal bool TryStartCheck()
     {
-        if (!CanContinueCheck) return false;
+        if (_check is not { Opened: false } check || !CanContinueCheck) return false;
+        check.Opened = true;
+        _checkedDuringAction = true;
         // 按 L 前的迟到命中可以取消检查。按 L 后以战斗结束判断为准，不跨编队画面判命中。
         _probeBeforeCheck = null;
         return true;
@@ -327,7 +369,11 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
                 Normal();
             }
 
-            if (game.Now >= end && !CanRescue(game.Read())) break;
+            if (game.Now >= end && !CanRescue(game.Read()))
+            {
+                ActionCompleted = _acted && !game.Stopped && !_ended && !state.Returning && !game.Read().HudHidden;
+                break;
+            }
         }
     }
 
@@ -430,6 +476,7 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
         var before = game.Read();
         var pressed = game.Now;
         game.Input(ElementalSkill, KeyType.KeyPress);
+        _acted = true;
         state.NeedsAttackBeforeCheck = true;
         state.NextProbe = pressed + 900;
         if (!Wait(250)) return false;
@@ -486,6 +533,7 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
             if (Interrupted() || !game.Read().QReady) return;
             var pressed = game.Now;
             game.Input(ElementalBurst, KeyType.KeyPress);
+            _acted = true;
             state.NeedsAttackBeforeCheck = true;
             // 等待动画结束和 HUD 恢复。只使用 Q 是否 Ready，不读取 Q 冷却秒数。
             if (!Wait(2050)) return;
