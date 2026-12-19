@@ -109,21 +109,42 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
     private long? _lastMouseUp;
     private long? _tapStarted;
     private ArlecchinoReading? _search;
-    private ArlecchinoReading? _stalled;
-    private ArlecchinoReading? _probeBeforeCheck;
+    private enum CheckPoint { SearchMiss, SearchDecrease, ProbeMiss, Stalled, AfterBurst }
+    private enum NextAction { None, Normal, Skill }
+    private readonly record struct CheckRequest(CheckPoint Point, ArlecchinoReading Start);
+    private CheckRequest? _request;
+    private bool _checkFollows;
+    private bool _partyKeyPressed;
+    private NextAction _nextAction;
     private bool _saving;
     private bool _ended;
     private bool _acted;
     private bool _checkedDuringAction;
     private const int CheckIntervalMs = 1500;
     private CheckScope? _check;
-    internal string? CheckReason { get; private set; }
+    internal string? CheckReason => _request?.Point switch
+    {
+        CheckPoint.SearchMiss => "整轮索敌未命中",
+        CheckPoint.SearchDecrease => "索敌减契",
+        CheckPoint.ProbeMiss => "E 就绪，重击和两次普攻后契量未变",
+        CheckPoint.Stalled => "契量超过 30% 且 1.5 秒未变",
+        CheckPoint.AfterBurst => "Q 后重击未增契",
+        _ => null
+    };
+    internal bool AwaitingTxtCheck => _checkFollows && _request.HasValue;
     internal bool ActionCompleted { get; private set; }
     internal bool NeedsEndCheck => ActionCompleted && !_checkedDuringAction;
 
     // 必须在执行 TXT 指令前重置。切人或出战确认失败时，可能根本没有进入 Run。
-    internal void BeginTxtAction()
+    internal void BeginTxtAction(bool checkFollows = false)
     {
+        _checkFollows = checkFollows;
+        if (state.AwaitingReturnFrame)
+        {
+            // 回点已安排重新索敌，不能再使用上个位置的命中或技能决定。
+            _request = null;
+            _nextAction = NextAction.None;
+        }
         _acted = false;
         _checkedDuringAction = false;
         ActionCompleted = false;
@@ -140,8 +161,8 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
         var current = game.Read();
         return (_held.Count != 0 && !CanHold(current)) || (!_saving && CanRescue(current)) ||
                (_search is { } start && current.SearchHitSince(start)) ||
-               (_probeBeforeCheck is { } probe && current.ChangedSince(probe)) ||
-               (_stalled is { } stalled && (current.Bond is not > 30 || current.ChangedSince(stalled) ||
+               (!_partyKeyPressed && _request is { Point: CheckPoint.ProbeMiss, Start: var probe } && current.ChangedSince(probe)) ||
+               (_request is { Point: CheckPoint.Stalled, Start: var stalled } && (current.Bond is not > 30 || current.ChangedSince(stalled) ||
                                             current.ChangedAt != stalled.ChangedAt));
     }
 
@@ -271,7 +292,7 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
     }
 
     // 若最新画面刚出现小幅变化，先等监控确认，不能趁候选帧未确认时打开编队。
-    private bool CanContinueCheck => !Interrupted() && (_stalled == null || game.Read().StableFrameAt > 0);
+    private bool CanContinueCheck => !Interrupted() && (_request?.Point != CheckPoint.Stalled || game.Read().StableFrameAt > 0);
 
     internal bool TryStartCheck()
     {
@@ -279,33 +300,86 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
         check.Opened = true;
         _checkedDuringAction = true;
         // 按 L 前的迟到命中可以取消检查。按 L 后以战斗结束判断为准，不跨编队画面判命中。
-        _probeBeforeCheck = null;
+        _partyKeyPressed = true;
         return true;
     }
 
-    private bool Check(string reason, ArlecchinoReading? stalled = null, ArlecchinoReading? probe = null)
+    private void RequestCheck(CheckPoint point, ArlecchinoReading start = default)
     {
-        if (Interrupted()) return false;
-        CheckReason = reason;
-        _stalled = stalled;
-        _probeBeforeCheck = probe;
-        try
+        if (Interrupted()) return;
+        _request = new CheckRequest(point, start);
+        _partyKeyPressed = false;
+        // attack 后紧跟同角色 check 时，只交出执行权。等待和按 L 均由 TXT 的 check 负责。
+        if (_checkFollows) return;
+
+        // 旧脚本没有后继 check，仍在本段内检查并执行相同的后续动作。
+        CompleteTxtCheck(game.CheckFinished());
+        if (!Interrupted() && game.Read().Bond.HasValue)
         {
-            _ended = game.CheckFinished();
-            // E 就绪时即使编队暂时遮住契条，也要保留接下来的索敌决定。
-            return CanContinueCheck && (probe.HasValue || game.Read().Bond.HasValue);
+            if (state.Opening) Search();
+            else ResumeAction();
         }
-        finally
+    }
+
+    // 只记录下一步，不在 TXT 的 check 中出招。保留重击前的基线，直到按 L 或取消检查。
+    internal void CompleteTxtCheck(bool finished)
+    {
+        _ended |= finished;
+        var pending = _request;
+        _request = null;
+        if (pending is not { } request || Interrupted() || state.AwaitingReturnFrame) return;
+        var current = game.Read();
+        var start = request.Start;
+        switch (request.Point)
         {
-            _stalled = null;
-            _probeBeforeCheck = null;
-            CheckReason = null;
+            case CheckPoint.SearchMiss:
+            case CheckPoint.SearchDecrease:
+                // 包括补攻和等待期间才确认的命中。
+                if (current.SearchHitSince(start))
+                {
+                    RecordSearchHit(start, current);
+                    _nextAction = NextAction.Skill;
+                }
+                else _nextAction = NextAction.Normal;
+                break;
+            case CheckPoint.ProbeMiss:
+                if (!_partyKeyPressed && current.ChangedSince(start))
+                {
+                    if (current.Increases != start.Increases) state.WeaponAt = current.IncreasedAt;
+                    _nextAction = NextAction.Skill;
+                }
+                else state.QueueSearch();
+                break;
+            case CheckPoint.Stalled:
+                if (current.ChangedSince(start) || current.Bond <= 30) break;
+                if (!_partyKeyPressed && (current.StableFrameAt == 0 || current.ChangedAt != start.ChangedAt)) break;
+                state.QueueSearch();
+                break;
+            case CheckPoint.AfterBurst:
+                _nextAction = NextAction.Skill;
+                break;
+        }
+    }
+
+    private void ResumeAction()
+    {
+        var action = _nextAction;
+        _nextAction = NextAction.None;
+        if (action == NextAction.Normal)
+        {
+            state.NormalSince = game.Now;
+            Normal();
+        }
+        else if (action == NextAction.Skill)
+        {
+            CastSkill();
+            state.NormalSince = game.Now;
         }
     }
 
     public void Run(int durationMs)
     {
-        if (game.Stopped || state.Returning) return;
+        if (game.Stopped || _ended || state.Returning || AwaitingTxtCheck) return;
         state.Started = true;
         if (state.AwaitingReturnFrame)
         {
@@ -324,6 +398,7 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
             var current = game.Read();
             if (CanRescue(current))
             {
+                _nextAction = NextAction.None;
                 Burst(rescue: true);
             }
             else if (state.Opening && state.OpeningNormalsRemaining > 0 && CanHold(current))
@@ -345,6 +420,10 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
             {
                 Search();
             }
+            else if (_nextAction != NextAction.None)
+            {
+                ResumeAction();
+            }
             else if (state.PendingSkillAt.HasValue && bond < collectPercent)
             {
                 Collect();
@@ -362,13 +441,14 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
             else if (bond > 30 && current.StableFrameAt > 0 &&
                      game.Now - Math.Max(current.ChangedAt, state.NormalSince) >= 1500)
             {
-                if (Check("契量超过 30% 且 1.5 秒未变", current)) Search();
+                RequestCheck(CheckPoint.Stalled, current);
             }
             else
             {
                 Normal();
             }
 
+            if (AwaitingTxtCheck) return;
             if (game.Now >= end && !CanRescue(game.Read()))
             {
                 ActionCompleted = _acted && !game.Stopped && !_ended && !state.Returning && !game.Read().HudHidden;
@@ -411,24 +491,18 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
         if (!result.SearchIncreasedSince(start))
         {
             if (!completed && !result.ChangedSince(start)) return;
-            if (!Check(result.ChangedSince(start) ? "索敌减契" : "整轮索敌未命中")) return;
-            // 保留检查前和检查期间的变化，尤其是先消耗契量、随后才确认的增契。
-            result = game.Read();
-        }
-        if (result.SearchHitSince(start))
-        {
-            // 索敌中即使是满契普攻消耗，只要 check 后仍在战斗，也按武器触发处理。
-            state.WeaponAt = result.Increases != start.Increases ? result.IncreasedAt : result.ChangedAt;
-            CastSkill();
-        }
-        else
-        {
-            // 落空后立即执行一个普通单元，然后重新判断收契、E、Q 等条件。
-            state.NormalSince = game.Now;
-            Normal();
+            RequestCheck(result.ChangedSince(start) ? CheckPoint.SearchDecrease : CheckPoint.SearchMiss, start);
             return;
         }
+        RecordSearchHit(start, result);
+        CastSkill();
         state.NormalSince = game.Now;
+    }
+
+    private void RecordSearchHit(ArlecchinoReading start, ArlecchinoReading result)
+    {
+        // 满契普攻消耗并确认继续战斗时，也按武器触发处理。
+        state.WeaponAt = result.Increases != start.Increases ? result.IncreasedAt : result.ChangedAt;
     }
 
     private void Probe(ArlecchinoReading start)
@@ -450,16 +524,8 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
 
             if (!result.ChangedSince(start))
             {
-                if (Check("E 就绪，重击和两次普攻后契量未变", probe: start))
-                {
-                    state.QueueSearch();
-                    Search();
-                    return;
-                }
-                // 等待按 L 时才确认的命中会取消检查，仍使用重击前的基线。
-                if (Interrupted()) return;
-                result = game.Read();
-                if (!result.ChangedSince(start)) return;
+                RequestCheck(CheckPoint.ProbeMiss, start);
+                return;
             }
 
             if (result.Increases != start.Increases) state.WeaponAt = result.IncreasedAt;
@@ -552,8 +618,8 @@ internal sealed class ArlecchinoRotation(IArlecchinoCombat game, ArlecchinoFight
                     }
                     else if (state.WeaponAt is not long weapon || game.Now - weapon > 14000)
                         Search();
-                    else if (Check("Q 后重击未增契"))
-                        CastSkill();
+                    else
+                        RequestCheck(CheckPoint.AfterBurst);
                     state.NormalSince = game.Now;
                     return;
                 }

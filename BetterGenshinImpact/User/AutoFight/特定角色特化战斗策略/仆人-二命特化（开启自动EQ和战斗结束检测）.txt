@@ -1,0 +1,1 @@
+仆人 attack(10),check

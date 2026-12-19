@@ -541,6 +541,11 @@ public class AutoFightTask : ISoloTask
         return string.Join("|", names);
     }
     
+    // 仅消费紧邻的同角色 check。不同角色、间隔其他命令和单独的 attack 仍按原脚本执行。
+    internal static bool HasFollowingCheck(IReadOnlyList<CombatCommand> commands, int index) =>
+        index + 1 < commands.Count && commands[index].Method == Method.Attack &&
+        commands[index + 1].Method == Method.Check && commands[index + 1].Name == commands[index].Name;
+
     //添加一个计时器，设定一个标志位，1000Ms内为true，超过1000Ms为false，战斗结束后重置计时器和标志位
     private volatile bool _fightDurationExceeded = true;
     
@@ -906,6 +911,17 @@ public class AutoFightTask : ISoloTask
         //旋转次数
         var rotationLimit = _taskParam.RotaryFactor == 1 ? 500 : _taskParam.FinishDetectConfig.RotationMode && _taskParam.FinishDetectConfig.RotateFindEnemyEnabled ? 50 : 6;
 
+        bool EndIfTimedOut()
+        {
+            var rotationLimitReached = AutoFightSeek.RotationCount >= rotationLimit;
+            if (!rotationLimitReached && timeoutStopwatch.Elapsed <= fightTimeout) return false;
+            TaskControl.Logger.LogInformation(rotationLimitReached ? "旋转次数达到上限，战斗结束" : "战斗超时结束");
+            fightEndFlag = true;
+            timeOutFlag = true;
+            FightEndTotoly = true;
+            return true;
+        }
+
         var (__quorumCoordinator, __onAllFightDone) = StartSharedFightEndCoordination();
 
         // 战斗操作
@@ -1101,6 +1117,15 @@ public class AutoFightTask : ISoloTask
                     
                     for (var i = 0; i < combatCommands.Count; i++)
                     {
+                        var commandIndex = i;
+                        var command = combatCommands[i];
+                        var lastCommand = i == 0 ? command : combatCommands[i - 1];
+                        var commandState = command.Name == arlecchino?.Name ? arlecchinoState : null;
+                        // 两条指令共用本次按键控制权，避免在交接时再次切人或插入盾奶动作。
+                        // 跳过时跳过整对，重试时从原 attack 开始。
+                        var checkFollows = commandState != null && _taskParam.FightFinishDetectEnabled &&
+                                           HasFollowingCheck(combatCommands, i);
+                        if (checkFollows) i++;
                         if (_skipFlag)
                         { 
                             await Task.Delay(100, cts2.Token);
@@ -1109,27 +1134,16 @@ public class AutoFightTask : ISoloTask
                         }
 
                         // 超时兜底检查（前置）：确保战斗命令循环的任何 continue 路径
-                        // （盾奶位跳过 / CD 跳过 / i-- 回退重试）都无法绕过战斗超时退出，
-                        // 杜绝"空转数小时不停"的极端情况。语义与下方原有超时判定完全一致。
-                        if (timeoutStopwatch.Elapsed > fightTimeout || AutoFightSeek.RotationCount >= rotationLimit)
-                        {
-                            TaskControl.Logger.LogInformation(AutoFightSeek.RotationCount >= rotationLimit ? "旋转次数达到上限，战斗结束" : "战斗超时结束");
-                            fightEndFlag = true;
-                            timeOutFlag = true;
-                            FightEndTotoly = true;
-                            break;
-                        }
+                        // （盾奶位跳过 / CD 跳过 / 回退重试）都无法绕过战斗超时退出。
+                        if (EndIfTimedOut()) break;
                         
-                        var command = combatCommands[i];
-                        var lastCommand = i == 0 ? command : combatCommands[i - 1];
                         // 回点期间保留当前 TXT 指令，仍经过上方的战斗超时检查。切人和指令末尾的 check 也会发键。
-                        var commandState = command.Name == arlecchino?.Name ? arlecchinoState : null;
                         if (commandState != null && (FightEndTotoly || cts2.IsCancellationRequested)) break;
                         using var combatInput = commandState?.TryBeginCommand();
                         if (commandState != null && combatInput == null)
                         {
                             await Task.Delay(30, cts2.Token);
-                            i--;
+                            i = commandIndex - 1;
                             continue;
                         }
                         
@@ -1154,7 +1168,7 @@ public class AutoFightTask : ISoloTask
                                     break;
                                 }
 
-                                if(i>0)i--;
+                                if (commandIndex > 0) i = commandIndex - 1;
                                 continue;     
                                 
                             }
@@ -1445,7 +1459,7 @@ public class AutoFightTask : ISoloTask
                                 useEq.Clear(); 
                                 if (guardianAvatar.IsSkillReady() && !cts2.Token.IsCancellationRequested)
                                 {
-                                    if(i>0)i--;
+                                    if (commandIndex > 0) i = commandIndex - 1;
                                     continue;
                                 }
                             }
@@ -1549,14 +1563,7 @@ public class AutoFightTask : ISoloTask
 
                         #endregion
                         
-                        if (timeoutStopwatch.Elapsed > fightTimeout || AutoFightSeek.RotationCount >= rotationLimit)
-                        {
-                            TaskControl.Logger.LogInformation(AutoFightSeek.RotationCount >= rotationLimit ? "旋转次数达到上限，战斗结束" : "战斗超时结束");
-                            fightEndFlag = true;
-                            timeOutFlag = true;
-                            FightEndTotoly  = true;
-                            break;
-                        }
+                        if (EndIfTimedOut()) break;
 
                         #region Q前寻敌处理
                         if (_finishDetectConfig.RotateFindEnemyEnabled && _taskParam.CheckBeforeBurst && (command.Method == Method.Burst || command.Args.Contains("q") || command.Args.Contains("Q")))
@@ -1627,7 +1634,7 @@ public class AutoFightTask : ISoloTask
                         if (arlecchinoAction)
                         {
                             // TXT 已明确指定仆人。直接使用队伍中的角色，避免沿用前一份脚本的“当前角色”。
-                            avatar.ArlecchinoStrategy?.BeginTxtAction();
+                            avatar.ArlecchinoStrategy?.BeginTxtAction(checkFollows);
                             if (!avatar.TrySwitch(15)) continue;
                             command.Execute(avatar);
                         }
@@ -1648,13 +1655,20 @@ public class AutoFightTask : ISoloTask
                         if (arlecchinoAction && commandState?.Returning == true)
                         {
                             // 先让回点取得控制权。恢复同一条指令时，以新一帧契量重新索敌。
-                            i--;
+                            i = commandIndex - 1;
                             continue;
                         }
-                        if (arlecchinoAction && avatar.ArlecchinoStrategy is { ActionCompleted: false })
+                        if (arlecchinoAction && avatar.ArlecchinoStrategy is { ActionCompleted: false, AwaitingTxtCheck: false })
                         {
                             // 出战尚未确认或中途离场时，等待下一帧，不能把空跑当成一整段 attack。
                             await Task.Delay(30, cts2.Token);
+                            if (checkFollows) continue;
+                        }
+                        if (checkFollows)
+                        {
+                            // attack 已经返回并释放所有按键。和自然到时一样，交给下方原生 TXT check。
+                            if (cts2.IsCancellationRequested || FightEndTotoly || EndIfTimedOut()) break;
+                            command = combatCommands[i];
                         }
                         //统计战斗人次
                         if (i == combatCommands.Count - 1 || command.Name != combatCommands[i + 1].Name)
@@ -1696,6 +1710,8 @@ public class AutoFightTask : ISoloTask
                             else
                             {
                                 fightEndFlag = await CheckFightFinish(delayTime, detectDelayTime, cts2.Token, avatar, autoArlecchino, "TXT 显式 check");
+                                if (checkFollows)
+                                    avatar.ArlecchinoStrategy?.CompleteTxtCheck(fightEndFlag || FightEndTotoly || cts2.IsCancellationRequested);
                             }
                         }
                         #endregion
@@ -2730,7 +2746,8 @@ public class AutoFightTask : ISoloTask
                     _totolyFlag = false;
                     return FightEndTotoly;
                 }
-                Logger.LogInformation("仆人特化 check 触发原因：{Reason}", strategy.CheckReason ?? arlecchinoReason);
+                var reason = strategy.AwaitingTxtCheck ? $"TXT check（{strategy.CheckReason}）" : strategy.CheckReason ?? arlecchinoReason;
+                Logger.LogInformation("仆人特化 check 触发原因：{Reason}", reason);
             }
             InputHub.Foreground.SimulateAction(GIActions.OpenPartySetupScreen);
             await Delay(detectDelayTime, _ct);

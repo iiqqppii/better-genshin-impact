@@ -112,13 +112,31 @@ public class ArlecchinoRotationTests
 
         internal void SkipTxtAction() => _rotation.BeginTxtAction();
         internal bool NeedsEndCheck => _rotation.NeedsEndCheck;
+        internal bool AwaitingTxtCheck => _rotation.AwaitingTxtCheck;
+        internal bool ActionCompleted => _rotation.ActionCompleted;
 
-        internal void Run(int duration = 0, int collect = 60, int threshold = 5)
+        // 相邻的 attack 和 check 按两条 TXT 指令执行。每次进入 attack 都复用同场策略。
+        internal void RunPaired(int duration = 0) => Run(duration, checkFollows: true);
+
+        internal void RunTxtCheck()
         {
             using var input = State.TryBeginCommand();
             Assert.NotNull(input);
-            _rotation = new ArlecchinoRotation(this, State, collect, threshold, _search, _normal);
-            _rotation.BeginTxtAction();
+            var finished = CheckFinished();
+            var before = Inputs.Count;
+            _rotation.CompleteTxtCheck(finished);
+            Assert.Equal(before, Inputs.Count); // 下一条 attack 才能执行后续动作
+            Assert.False(AwaitingTxtCheck);
+            Assert.Empty(_held);
+        }
+
+        internal void Run(int duration = 0, int collect = 60, int threshold = 5, bool checkFollows = false)
+        {
+            using var input = State.TryBeginCommand();
+            Assert.NotNull(input);
+            if (!checkFollows || _rotation == null)
+                _rotation = new ArlecchinoRotation(this, State, collect, threshold, _search, _normal);
+            _rotation.BeginTxtAction(checkFollows);
             try { _rotation.Run(duration); }
             finally
             {
@@ -126,6 +144,235 @@ public class ArlecchinoRotationTests
                 Assert.False(Fast);
             }
         }
+    }
+
+    [Fact]
+    public void RepeatingTenSecondTxtPairWithoutEnemiesResumesAtEachCheckPoint()
+    {
+        var game = new Combat(freshFight: true);
+        game.Frame = game.Frame with { Bond = 0, Skill = SkillCdState.Ready };
+        var reasons = new List<string?>();
+        game.OnCheck = () =>
+        {
+            reasons.Add(game.CheckReason);
+            game.WaitForUpdate(250);
+            return game.Checks == 3;
+        };
+
+        game.RunPaired(10000);
+        Assert.Equal(Start + 1470 + 4800, game.Now); // 开场三次普攻，整轮索敌
+        Assert.Empty(reasons);
+        game.RunTxtCheck();
+
+        var second = game.Now;
+        game.Inputs.Clear();
+        game.RunPaired(10000);
+        Assert.Equal(second + 490 + 1530, game.Now); // 补一次普攻，然后探测 E
+        Assert.Equal(new[] { NormalAttack, MoveForward }.Concat(ProbeInputs), game.Pressed);
+        Assert.Single(reasons);
+        game.RunTxtCheck();
+
+        var third = game.Now;
+        game.Inputs.Clear();
+        game.RunPaired(10000);
+        Assert.Equal(third + 4800, game.Now); // 直接重新索敌
+        Assert.Equal(new[] { MoveForward, MoveRight, NormalAttack }, game.Pressed.Take(3));
+        Assert.Equal(2, reasons.Count);
+        game.RunTxtCheck();
+        Assert.Equal(new[] { "整轮索敌未命中", "E 就绪，重击和两次普攻后契量未变", "整轮索敌未命中" }, reasons);
+        game.Inputs.Clear();
+        game.RunPaired(10000);
+        Assert.Empty(game.Inputs);
+    }
+
+    [Fact]
+    public void TxtSearchMissYieldsBeforeAnyCheckInputThenResumesWithOneNormal()
+    {
+        var game = new Combat(freshFight: true, search: "keydown(a),mousedown,wait(0.45),mouseup,keyup(a)");
+        game.Frame = game.Frame with { Bond = 0, Skill = SkillCdState.Ready };
+        game.RunPaired(10000);
+        Assert.Equal(Start + 3 * 490 + 450, game.Now);
+        Assert.Equal(0, game.Checks);
+        Assert.True(game.AwaitingTxtCheck);
+        Assert.False(game.ActionCompleted);
+        Assert.False(game.NeedsEndCheck);
+        Assert.Equal("整轮索敌未命中", game.CheckReason);
+        Assert.Equal(new[] { NormalAttack, MoveForward, NormalAttack, MoveForward, NormalAttack, MoveForward,
+            MoveLeft, NormalAttack }, game.Pressed);
+
+        game.Inputs.Clear();
+        game.RunTxtCheck();
+        Assert.Equal(1, game.Checks);
+        Assert.Equal(new[] { NormalAttack }, game.Pressed); // 消除重击后摇的补攻留给 TXT check
+        game.Inputs.Clear();
+        game.RunPaired();
+        Assert.Equal(new[] { NormalAttack, MoveForward }, game.Pressed);
+        Assert.Null(game.State.WeaponAt);
+        game.Inputs.Clear();
+        game.RunPaired(10000);
+        Assert.Equal(ProbeInputs, game.Pressed); // 普攻续接只消费一次，E 就绪流程随后恢复
+        Assert.True(game.AwaitingTxtCheck);
+        Assert.Equal(1, game.Checks);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TxtSearchDecreaseCastsOnNextAttackOnlyIfFightContinues(bool finished)
+    {
+        var game = new Combat { OnCheck = () => finished };
+        game.State.Opening = true;
+        game.Frame = game.Frame with { Bond = 200, Skill = SkillCdState.Ready };
+        game.After(220, () => game.ChangeBond(-7));
+        game.RunPaired(10000);
+        Assert.Equal(Start + 220, game.Now);
+        Assert.Equal("索敌减契", game.CheckReason);
+        Assert.Equal(0, game.Checks);
+        Assert.Equal(3, game.Inputs.Count(i => i.Type == KeyType.KeyUp && i.At == game.Now));
+        game.RunTxtCheck();
+        Assert.Equal(1, game.Checks);
+        Assert.DoesNotContain(ElementalSkill, game.Pressed);
+        game.Inputs.Clear();
+        var resumed = game.Now;
+        game.RunPaired();
+        if (finished)
+        {
+            Assert.Empty(game.Inputs);
+            Assert.Null(game.State.PendingSkillAt);
+        }
+        else
+        {
+            Assert.Equal(new[] { ElementalSkill }, game.Pressed);
+            Assert.Equal(Start + 220, game.State.WeaponAt);
+            Assert.Equal(resumed, game.State.PendingSkillAt);
+        }
+    }
+
+    [Fact]
+    public void TxtProbeMissWaitsForHudAndSearchesInsteadOfRepeatingReadySkillProbe()
+    {
+        var game = new Combat(search: "keydown(a),mousedown,wait(0.45),mouseup,keyup(a)");
+        game.Frame = game.Frame with { Bond = 0, Skill = SkillCdState.Ready };
+        game.RunPaired(10000);
+        Assert.Equal(Start + 1530, game.Now);
+        Assert.Equal(ProbeInputs, game.Pressed);
+        Assert.True(game.AwaitingTxtCheck);
+        Assert.Equal(0, game.Checks);
+        game.OnCheck = () =>
+        {
+            game.ChangeBond(25); // 按 L 后的变化不能算作重击命中
+            game.Frame = game.Frame with { Bond = null, HudHidden = true };
+            return false;
+        };
+        game.RunTxtCheck();
+        Assert.Equal(ProbeInputs, game.Pressed);
+        Assert.Equal(1, game.Checks);
+        game.Inputs.Clear();
+        var resumed = game.Now;
+        game.After(90, () => game.Frame = game.Frame with { Bond = 25, HudHidden = false });
+        game.After(270, () => game.ChangeBond(25));
+        game.RunPaired(100);
+        Assert.Equal(new[] { MoveLeft, NormalAttack, ElementalSkill }, game.Pressed);
+        Assert.Equal(resumed + 270, game.State.WeaponAt);
+        Assert.Equal(game.State.WeaponAt, game.State.PendingSkillAt);
+    }
+
+    [Theory]
+    [InlineData(-7)]
+    [InlineData(25)]
+    public void TxtProbeLateHitBeforePartyKeyCancelsCheckAndDefersSkillUntilNextAttack(int delta)
+    {
+        var game = new Combat();
+        game.Frame = game.Frame with { Skill = SkillCdState.Ready };
+        game.RunPaired(10000);
+        Assert.True(game.AwaitingTxtCheck);
+        var hit = game.Now + 120;
+        game.After(120, () => game.ChangeBond(delta));
+        game.RunTxtCheck();
+        Assert.Equal(0, game.Checks);
+        Assert.Equal(ProbeInputs, game.Pressed);
+        game.Inputs.Clear();
+        game.RunPaired();
+        Assert.Equal(new[] { ElementalSkill }, game.Pressed);
+        if (delta > 0) Assert.Equal(hit, game.State.WeaponAt);
+        else Assert.Null(game.State.WeaponAt);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TxtStallResumesSearchUnlessBondChangedBeforePartyKey(bool changed)
+    {
+        var game = new Combat();
+        game.State.NormalSince = Start - 1500;
+        game.Frame = game.Frame with { ChangedAt = Start - 1500 };
+        game.RunPaired(10000);
+        Assert.Empty(game.Inputs);
+        Assert.Equal(0, game.Checks);
+        Assert.True(game.AwaitingTxtCheck);
+        if (changed) game.BeforeOpen = () => game.ChangeBond(-7);
+        game.RunTxtCheck();
+        Assert.Equal(changed ? 0 : 1, game.Checks);
+        Assert.Empty(game.Inputs);
+        if (!changed) game.After(220, () => game.ChangeBond(25));
+        game.RunPaired();
+        Assert.Equal(changed ? new[] { NormalAttack, MoveForward } :
+            new[] { MoveForward, MoveRight, NormalAttack, ElementalSkill }, game.Pressed);
+    }
+
+    [Fact]
+    public void TxtCheckAfterBurstResumesWithSkillInsteadOfProbingAgain()
+    {
+        var game = new Combat();
+        game.Frame = game.Frame with { Bond = 20, QReady = true };
+        game.State.WeaponAt = Start - 1000;
+        game.RunPaired(10000);
+        Assert.Equal(new[] { ElementalBurst, NormalAttack }, game.Pressed);
+        Assert.Equal(0, game.Checks);
+        Assert.Equal("Q 后重击未增契", game.CheckReason);
+        game.RunTxtCheck();
+        Assert.Equal(1, game.Checks);
+        Assert.DoesNotContain(ElementalSkill, game.Pressed);
+        game.Inputs.Clear();
+        game.RunPaired();
+        Assert.Equal(new[] { ElementalSkill }, game.Pressed);
+        Assert.NotNull(game.State.PendingSkillAt);
+    }
+
+    [Fact]
+    public void TxtTimedAttackCanCheckOnceAndCoalescesNearbyExplicitCheck()
+    {
+        var game = new Combat();
+        game.Frame = game.Frame with { Bond = 0 };
+        game.RunPaired(10000);
+        Assert.True(game.ActionCompleted);
+        Assert.False(game.AwaitingTxtCheck);
+        Assert.Equal(0, game.Checks);
+        game.RunTxtCheck();
+        Assert.Equal(1, game.Checks);
+        game.Inputs.Clear();
+        game.RunPaired();
+        Assert.Equal(new[] { NormalAttack, MoveForward }, game.Pressed);
+        game.RunTxtCheck();
+        Assert.Equal(1, game.Checks);
+    }
+
+    [Fact]
+    public async Task DistanceReturnDiscardsPendingSkillAfterTxtCheck()
+    {
+        var game = new Combat();
+        game.State.Opening = true;
+        game.After(220, () => game.ChangeBond(-7));
+        game.RunPaired(10000);
+        game.RunTxtCheck();
+        using (await game.State.BeginDistanceReturnAsync(CancellationToken.None))
+            game.ChangeBond(25);
+        game.Inputs.Clear();
+        var resumed = game.Now;
+        game.After(310, () => game.ChangeBond(25));
+        game.RunPaired();
+        Assert.Equal(new[] { MoveForward, MoveRight, NormalAttack, ElementalSkill }, game.Pressed);
+        Assert.Equal(resumed + 310, game.State.WeaponAt);
     }
 
     [Fact]
