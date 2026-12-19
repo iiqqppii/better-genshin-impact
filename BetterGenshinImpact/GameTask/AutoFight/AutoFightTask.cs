@@ -2833,13 +2833,7 @@ public class AutoFightTask : ISoloTask
                 return true;
             }
 
-            if (strategy != null)
-            {
-                Logger.LogInformation("仆人特化 check 未判定结束，按键后等待 {Delay}ms，{Indicator}，血量数字{Health}",
-                    detectDelayTime, paimonMode ? (paiMon2 ? "派蒙可见" : "派蒙不可见") : (paiMon2 ? "未识别到编队读条" : "识别到编队读条"),
-                    aa ? "可见" : "不可见");
-            }
-            else if ((_taskParam.RotaryFactor != 1 && !_taskParam.FinishDetectConfig.EndModel))
+            if ((_taskParam.RotaryFactor != 1 && !_taskParam.FinishDetectConfig.EndModel))
                 Logger.LogInformation("{t}：未识别到战斗结束",
                     _taskParam.FinishDetectConfig.EndModel && _taskParam.FinishDetectConfig.RotateFindEnemyEnabled
                         ? "快速模式"
