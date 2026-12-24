@@ -53,9 +53,10 @@ public class ServantRestartTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void AfterOpeningCheckUnknownSkillCannotBlockNormalAttacks(bool becomesReady)
+    [InlineData(SkillCdState.Unknown)]
+    [InlineData(SkillCdState.Cooldown)]
+    [InlineData(SkillCdState.Ready)]
+    public void OpeningHitSendsSkillOnFirstActiveFrameRegardlessOfNewClassification(SkillCdState skill)
     {
         var keys = new List<(Button, Stroke)>();
         var combat = new ServantCombat(new AutoFightConfig().CreateServantOptions(Assert.Fail),
@@ -64,14 +65,16 @@ public class ServantRestartTests
         combat.Tick(0, start);
         Assert.Equal(Checkpoint.OpeningHit, combat.Tick(100, start with { Time = 100, Bond = 75, Decreases = 1 }));
         keys.Clear();
-        var frame = start with { Time = 800, Bond = 75, Decreases = 1, Skill = SkillCdState.Unknown };
-        combat.Tick(800, frame);
+        var frame = start with { Time = 800, Bond = 75, Decreases = 1, Skill = skill };
+        combat.Tick(200, null);
+        combat.Tick(500, frame with { Time = 500, HudHidden = true, Bond = null });
         Assert.Empty(keys);
-        if (becomesReady) frame = frame with { Skill = SkillCdState.Ready };
-        for (int t = 850; t <= 1150; t += 50) combat.Tick(t, frame with { Time = t });
-        Assert.Equal(becomesReady ? 1 : 0, keys.Count(k => k == (Button.Skill, Stroke.Press)));
+        combat.Tick(800, frame);
+        Assert.Equal((Button.Skill, Stroke.Press), Assert.Single(keys));
         Assert.Equal(Phase.Normal, combat.Current);
-        Assert.Contains((Button.Attack, Stroke.Down), keys);
+        combat.Tick(805, frame);
+        Assert.Equal((Button.Attack, Stroke.Down), keys[1]);
+        Assert.False(combat.Pending);
     }
 
     [Fact]

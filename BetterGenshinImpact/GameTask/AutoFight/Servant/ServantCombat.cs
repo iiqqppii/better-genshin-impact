@@ -18,7 +18,6 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     private ServantFrame _actionStart = null!; // 进入各脚本时的不可变快照
     private long? _normalSince;
     private long? _unreadableSince;
-    private long? _unknownSkillSince;
     private bool _quietDue;
     private int _rounds, _hits;
     private double _beforeAttack;
@@ -29,7 +28,6 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     private long? _confirmSkill;
     private bool _wasReady;
     private double? _previousCd;
-    private bool _openingSkill;
     private bool _needNormal;
     private bool _started;
     private long? _weaponAt;
@@ -85,13 +83,13 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         f.Bond is <= 30 && f.Skill == SkillCdState.Cooldown &&
         f.Seconds > options.CooldownForBurst && f.Burst == BurstReadyState.Ready;
 
-    private void PressSkill(long now, ServantFrame f, bool opening)
+    private void PressSkill(long now, ServantFrame? emergency = null)
     {
         _lastSkill = now;
         _confirmSkill = now;
-        _wasReady = f.Skill == SkillCdState.Ready;
-        _previousCd = f.Seconds;
-        _openingSkill = opening;
+        // 常规 E 已在进入流程前确认就绪。只有红血抢救可能在冷却中尝试 E。
+        _wasReady = emergency == null || emergency.Skill == SkillCdState.Ready;
+        _previousCd = emergency?.Seconds;
         send(Button.Skill, Stroke.Press);
     }
 
@@ -105,11 +103,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         _confirmSkill = null;
         SkillConfirmedAt = f.Time;
         Pending = true;
-        if (_openingSkill && options.CollectOpening && Current == Phase.Normal)
-        {
-            Begin(Phase.Collect, f, ServantScript.Collect);
-        }
-        else if (Current == Phase.Normal && f.Bond < options.CollectBelow)
+        if (Current == Phase.Normal && f.Bond < options.CollectBelow)
         {
             _sequence.Stop();
             Current = Phase.Main;
@@ -128,7 +122,6 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     public Checkpoint Tick(long now, ServantFrame? frame)
     {
         var result = Advance(now, frame);
-        if (Current is not (Phase.OpeningSkill or Phase.Skill)) _unknownSkillSince = null;
         if (result != Checkpoint.None || Current is not (Phase.Main or Phase.Normal))
             EndNormalRun();
         return result;
@@ -178,7 +171,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
             if (now - _lastSkill < 900) Burst(now);
             else
             {
-                PressSkill(now, f, false);
+                PressSkill(now, emergency: f);
                 _since = now;
                 Current = Phase.Emergency;
             }
@@ -192,19 +185,31 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
             Begin(Phase.Opening, f, options.Opening);
         }
 
+        // check 只判断战斗是否结束。续接已决定的 E 时无需再读 E 或等契量恢复。
+        if (Current is Phase.OpeningSkill or Phase.Skill)
+        {
+            PressSkill(now);
+            if ((Current == Phase.OpeningSkill && options.CollectOpening) || f.Bond < options.CollectBelow)
+                Begin(Phase.Collect, f, ServantScript.Collect);
+            else
+                Begin(Phase.Normal, f, options.Normal);
+            return Checkpoint.None;
+        }
+
         if (f.Bond == null && Current != Phase.Opening)
         {
             _unreadableSince ??= now;
-            if (now - _unreadableSince < 1500)
+            // 已在契量未知时起步的后续动作照常跑完，不把未知视为收契成功或失败。
+            bool continuing = (Current is Phase.Normal or Phase.Collect) && _actionStart.Bond == null;
+            if (!continuing && now - _unreadableSince < 1500)
             {
                 Pause(now);
                 return Checkpoint.None;
             }
             // 持续读不到契时只能普攻，不能推断空契、收契或进入 E 试探。
             // 其他分支保留进度，先交给 TXT 检查，恢复读数后再续接。
-            if (Current is Phase.Main or Phase.OpeningSkill or Phase.Skill)
-                Begin(Phase.Normal, f, options.Normal);
-            if (Current != Phase.Normal)
+            if (Current == Phase.Main) Begin(Phase.Normal, f, options.Normal);
+            if (!continuing && Current != Phase.Normal)
             {
                 Pause(now);
                 return Checkpoint.BondUnavailable;
@@ -269,16 +274,6 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
             case Phase.Strike:
             case Phase.Evaluate:
                 return Search(now, f);
-            case Phase.OpeningSkill:
-            case Phase.Skill:
-                if (now - _lastSkill < 900) break;
-                // check 后留出重新识别 E 的时间。持续未知则跳过这次 E，继续普攻。
-                if (f.Skill == SkillCdState.Unknown && now - (_unknownSkillSince ??= now) < 250) break;
-                if (f.Skill == SkillCdState.Ready)
-                    PressSkill(now, f, Current == Phase.OpeningSkill);
-                // E 确认与普攻并行，确认后可立即让位给开局重击。
-                Begin(Phase.Normal, f, options.Normal);
-                break;
             case Phase.Collect:
             case Phase.RetryCollect:
                 if (!_sequence.Complete(now)) break;
@@ -288,11 +283,15 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
                     Begin(Phase.RetryNormal, f, options.Normal);
                     break;
                 }
+                _confirmSkill = null; // 本轮收契已结束，迟到的冷却画面不能再挂上待回收标记。
                 Pending = false;
                 Current = Phase.Main;
                 break;
             case Phase.RetryNormal:
-                if (_sequence.Complete(now)) Begin(Phase.RetryCollect, f, ServantScript.Collect);
+                if (!_sequence.Complete(now)) break;
+                // 按 E 后仍就绪，普攻结束回主循环重新试探，无需为这次漏放再重击。
+                if (!Pending && f.Skill == SkillCdState.Ready) Current = Phase.Main;
+                else Begin(Phase.RetryCollect, f, ServantScript.Collect);
                 break;
         }
         return Checkpoint.None;

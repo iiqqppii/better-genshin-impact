@@ -133,17 +133,69 @@ public class ServantTests
     [InlineData(true, 80, true)]
     [InlineData(false, 60, false)]
     [InlineData(false, 59, true)]
-    public void OpeningSkillRequiresConfirmationThenRespectsOption(bool enabled, double bond, bool expect)
+    public void OpeningFollowUpStartsBeforeCooldownConfirmation(bool enabled, double bond, bool expect)
     {
         var f = new Fight(enabled);
+        f.Frame = f.Frame with { Bond = bond };
         f.OpenWithSkill();
-        f.Tick(40);
+        Assert.Equal(expect ? Phase.Collect : Phase.Normal, f.Combat.Current);
+        f.Frame = f.Frame with { Skill = SkillCdState.Unknown };
+        f.Tick();
+        Assert.Equal((expect ? Button.Attack : Button.A, Stroke.Down), f.Sent[^1]);
         Assert.False(f.Combat.Pending);
         f.Frame = f.Frame with { Skill = SkillCdState.Cooldown, Bond = bond };
         f.Tick(100);
         Assert.True(f.Combat.Pending);
         Assert.Equal(expect, f.Combat.Current == Phase.Collect);
         Assert.NotNull(f.Combat.SkillConfirmedAt);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MissedSkillReturnsToProbeAfterNormalAttacks(bool charge)
+    {
+        var f = new Fight(charge);
+        f.OpenWithSkill();
+        // 模拟 E 按键未生效，分类一直为 Ready。
+        f.Until(Phase.Probe);
+        Assert.Contains((Button.A, Stroke.Down), f.Sent);
+        Assert.Equal(charge ? 1 : 0, f.Sent.Count(k => k == (Button.Attack, Stroke.Down)));
+        Assert.Single(f.Sent.Where(k => k.Item1 == Button.Skill));
+        Assert.False(f.Combat.Pending);
+        Assert.Null(f.Combat.SkillConfirmedAt);
+    }
+
+    [Fact]
+    public void OpeningOptionCommitsChargeEvenIfBondAndSkillAreUnreadableAfterCheck()
+    {
+        var f = new Fight(true);
+        f.Tick();
+        f.Frame = f.Frame with { Increases = 1 };
+        Assert.Equal(Checkpoint.OpeningHit, f.Tick());
+        f.Frame = f.Frame with { Skill = SkillCdState.Unknown, Bond = null };
+        f.Tick(400);
+        Assert.Equal((Button.Skill, Stroke.Press), f.Sent[^1]);
+        f.Tick();
+        Assert.Equal((Button.Attack, Stroke.Down), f.Sent[^1]);
+        f.Tick(450);
+        Assert.Equal((Button.Attack, Stroke.Up), f.Sent[^1]);
+        Assert.Equal(Checkpoint.BondUnavailable, f.Tick(150));
+        Assert.False(f.Combat.Pending);
+    }
+
+    [Fact]
+    public void RedAfterOpeningCheckTakesPriorityWithoutDuplicatingSkill()
+    {
+        var f = new Fight(true);
+        f.Tick();
+        f.Frame = f.Frame with { Increases = 1 };
+        Assert.Equal(Checkpoint.OpeningHit, f.Tick());
+        f.Sent.Clear();
+        f.Frame = f.Frame with { Red = true, Skill = SkillCdState.Unknown, Burst = BurstReadyState.Ready };
+        f.Tick(400);
+        f.Tick(100);
+        Assert.Equal(new[] { (Button.Skill, Stroke.Press), (Button.Burst, Stroke.Press) }, f.Sent);
     }
 
     [Fact]
@@ -272,8 +324,11 @@ public class ServantTests
         Assert.Equal(Checkpoint.TargetFound, f.Tick());
         Assert.Equal((Button.A, Stroke.Up), f.Sent[^1]);
         Assert.Equal(Phase.Skill, f.Combat.Current);
+        f.Frame = f.Frame with { Skill = SkillCdState.Unknown, Bond = null };
         f.Tick(1500);
         Assert.Equal((Button.Skill, Stroke.Press), f.Sent[^1]);
+        f.Tick();
+        Assert.Equal((Button.A, Stroke.Down), f.Sent[^1]);
     }
 
     [Theory]
@@ -308,8 +363,12 @@ public class ServantTests
         }
         Assert.Equal(Phase.Skill, f.Combat.Current);
         Assert.DoesNotContain((Button.Skill, Stroke.Press), f.Sent);
+        f.Frame = f.Frame with { Skill = SkillCdState.Cooldown };
         f.Tick(400);
         Assert.Equal((Button.Skill, Stroke.Press), f.Sent[^1]);
+        Assert.Equal(Phase.Collect, f.Combat.Current);
+        f.Tick();
+        Assert.Equal((Button.Attack, Stroke.Down), f.Sent[^1]);
         Assert.False(ServantSearch.Turned(179, -179, 135));
         var diagonal = ServantSearch.ReverseMove(new(-45, 0));
         Assert.Equal(new[] { Button.S, Button.D }, diagonal.Where(s => s.Stroke == Stroke.Down).Select(s => s.Button));
