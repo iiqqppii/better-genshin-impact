@@ -186,6 +186,17 @@ public class ServantTrackingTests
     }
 
     [Fact]
+    public void DifferentEmblemTintStillRequiresTwoMatchingBars()
+    {
+        using var image = Screen();
+        Icon(image, Shifted);
+        Bars(image, 110, 110, Pink);
+        Assert.Equal(100d, ServantBondDetector.Read(image, false));
+        Cv2.Rectangle(image, new Rect(1000, 1016, 110, 4), Scalar.All(0), -1);
+        Assert.Null(ServantBondDetector.Read(image, false));
+    }
+
+    [Fact]
     public void RingOrPinkPatchAloneCannotRecalibrate()
     {
         using var image = Screen();

@@ -9,7 +9,7 @@ internal enum Phase
     Skill, Collect, RetryNormal, RetryCollect, Emergency, ConfirmBurst, Recover
 }
 
-internal enum Checkpoint { None, OpeningComplete, OpeningHit, TargetFound, Miss, Quiet, Returned }
+internal enum Checkpoint { None, OpeningComplete, OpeningHit, TargetFound, Miss, Quiet, Returned, BondUnavailable }
 
 /// <summary>战斗线程独占。一场一个实例，仅通过 TXT check 交接并保存续接阶段。</summary>
 internal sealed class ServantCombat(ServantOptions options, Action<Button, Stroke> send)
@@ -17,6 +17,8 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     private readonly ServantSequence _sequence = new(send);
     private ServantFrame _actionStart = null!; // 进入各脚本时的不可变快照
     private long? _normalSince;
+    private long? _unreadableSince;
+    private long? _unknownSkillSince;
     private bool _quietDue;
     private int _rounds, _hits;
     private double _beforeAttack;
@@ -55,6 +57,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     public Checkpoint Returned()
     {
         EndNormalRun();
+        _unreadableSince = null;
         _sequence.Stop();
         _started = true;
         _confirmSkill = null;
@@ -125,6 +128,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     public Checkpoint Tick(long now, ServantFrame? frame)
     {
         var result = Advance(now, frame);
+        if (Current is not (Phase.OpeningSkill or Phase.Skill)) _unknownSkillSince = null;
         if (result != Checkpoint.None || Current is not (Phase.Main or Phase.Normal))
             EndNormalRun();
         return result;
@@ -132,8 +136,9 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
 
     private Checkpoint Advance(long now, ServantFrame? f)
     {
-        if (f == null || !f.Fresh(now))
+        if (f == null || !f.Fresh(now) || f.HudHidden && Current != Phase.ConfirmBurst)
         {
+            _unreadableSince = null;
             Pause(now);
             return Checkpoint.None;
         }
@@ -153,7 +158,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         }
         if (Current == Phase.Recover)
         {
-            if (now - _lastBurst < 2000 || f.Bond == null) return Checkpoint.None;
+            if (now - _lastBurst < 2000) return Checkpoint.None;
             Current = Phase.Main;
         }
 
@@ -179,21 +184,41 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
             }
             return Checkpoint.None;
         }
-        if (f.Bond == null)
-        {
-            Pause(now);
-            return Checkpoint.None;
-        }
+        // 采样线程已确认主界面和出战角色。开场普攻本身不依赖契量，
+        // 留有上一场的契、暂时读不准时也可以开打，变化仍须由有效读数确认。
         if (!_started)
         {
             _started = true;
             Begin(Phase.Opening, f, options.Opening);
         }
 
+        if (f.Bond == null && Current != Phase.Opening)
+        {
+            _unreadableSince ??= now;
+            if (now - _unreadableSince < 1500)
+            {
+                Pause(now);
+                return Checkpoint.None;
+            }
+            // 持续读不到契时只能普攻，不能推断空契、收契或进入 E 试探。
+            // 其他分支保留进度，先交给 TXT 检查，恢复读数后再续接。
+            if (Current is Phase.Main or Phase.OpeningSkill or Phase.Skill)
+                Begin(Phase.Normal, f, options.Normal);
+            if (Current != Phase.Normal)
+            {
+                Pause(now);
+                return Checkpoint.BondUnavailable;
+            }
+            if (!_sequence.Complete(now)) return Checkpoint.None;
+            _needNormal = false;
+            return Handoff(Checkpoint.BondUnavailable, Phase.Main);
+        }
+        _unreadableSince = null;
+
         switch (Current)
         {
             case Phase.Opening:
-                if (f.Skill == SkillCdState.Ready && (f.Increases > _actionStart.Increases || f.Decreases > _actionStart.Decreases))
+                if (f.Bond != null && f.Skill == SkillCdState.Ready && (f.Increases > _actionStart.Increases || f.Decreases > _actionStart.Decreases))
                     return Handoff(Checkpoint.OpeningHit, Phase.OpeningSkill);
                 if (_sequence.Complete(now)) return Handoff(Checkpoint.OpeningComplete, Phase.Main);
                 break;
@@ -246,7 +271,9 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
                 return Search(now, f);
             case Phase.OpeningSkill:
             case Phase.Skill:
-                if (f.Skill == SkillCdState.Unknown || now - _lastSkill < 900) break;
+                if (now - _lastSkill < 900) break;
+                // check 后留出重新识别 E 的时间。持续未知则跳过这次 E，继续普攻。
+                if (f.Skill == SkillCdState.Unknown && now - (_unknownSkillSince ??= now) < 250) break;
                 if (f.Skill == SkillCdState.Ready)
                     PressSkill(now, f, Current == Phase.OpeningSkill);
                 // E 确认与普攻并行，确认后可立即让位给开局重击。

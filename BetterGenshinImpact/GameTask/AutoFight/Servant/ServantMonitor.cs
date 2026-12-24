@@ -3,6 +3,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using BetterGenshinImpact.GameTask.AutoFight.Model;
+using BetterGenshinImpact.GameTask.Common.BgiVision;
 using BetterGenshinImpact.GameTask.Common.Element.Assets;
 using BetterGenshinImpact.GameTask.Common.Map;
 using BetterGenshinImpact.GameTask.Common.Map.MiniMap;
@@ -76,7 +77,8 @@ internal sealed class ServantMonitor(Avatar avatar)
         catch { captured.Dispose(); throw; }
         using (region)
         {
-            if (!CombatHealthDetector.IsPaimonVisible(region))
+            // 单个头冠像素受缩放和特效影响时，再用 BGI 的主界面模板确认。
+            if (!CombatHealthDetector.IsPaimonVisible(region) && !Bv.IsInMainUi(region))
             {
                 Reset();
                 _latest = new(now, null, 0, 0, false, SkillCdState.Unknown, BurstReadyState.Unknown, HudHidden: true);
@@ -91,16 +93,20 @@ internal sealed class ServantMonitor(Avatar avatar)
 
             bool red = CombatHealthDetector.IsRedBlood(region);
             var bond = ServantBondDetector.Read(region.SrcMat, red);
+            // 先清除旧结果并记录尝试时间。分类异常时下一帧仍能提供普攻所需的出战画面，
+            // 不会在每次采样时都卡在同一项分类，也不会沿用上次的就绪状态。
             if (now - _burstAt >= 120)
             {
-                _burst = Avatar.IsBurstReadyByClassify(region);
                 _burstAt = now;
+                _burst = BurstReadyState.Unknown;
+                _burst = Avatar.IsBurstReadyByClassify(region);
             }
             if (now - _skillAt >= 90)
             {
-                _skill = avatar.IsESkillReadyByClassify(region).State;
-                _seconds = null;
                 _skillAt = now;
+                _seconds = null;
+                _skill = SkillCdState.Unknown;
+                _skill = avatar.IsESkillReadyByClassify(region).State;
                 // 仅契空 Q 和冷却重置确认需要秒数。OCR 失败绝不推断剩余 CD。
                 if (_skill == SkillCdState.Cooldown && ReadCooldown &&
                     (bond is <= 30 && _burst == BurstReadyState.Ready || Fast))

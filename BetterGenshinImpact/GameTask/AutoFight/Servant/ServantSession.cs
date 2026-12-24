@@ -23,6 +23,8 @@ internal sealed class ServantSession : IDisposable
     private readonly HashSet<CombatCommand> _attacks = [];
     private readonly HashSet<CombatCommand> _checks = [];
     private Task? _worker;
+    private long? _waitingSince;
+    private long _nextWarning;
     private volatile bool _returned;
     private Checkpoint _checkpoint;
     private bool Stopped => _stop.IsCancellationRequested || AutoFightTask.FightEndTotoly;
@@ -79,7 +81,11 @@ internal sealed class ServantSession : IDisposable
         if (Stopped || _returned || AutoFightTask.IsReturningToFightPoint) return;
         if (!avatar.TrySwitch(15, false) || Stopped) return;
         long start = Environment.TickCount64;
-        _worker ??= Task.Run(() => _monitor.Run(_stop.Token));
+        if (_worker == null)
+        {
+            Logger.LogInformation("仆人特化已启动，开始检测生命之契");
+            _worker = Task.Run(() => _monitor.Run(_stop.Token));
+        }
         try
         {
             while (!Stopped)
@@ -102,8 +108,10 @@ internal sealed class ServantSession : IDisposable
                 {
                     if (Stopped || _returned || AutoFightTask.IsReturningToFightPoint) return;
                     var frame = _monitor.Latest;
+                    if (frame?.Time <= start) frame = null;
+                    ReportWaiting(now, frame);
                     var previous = _combat.Current;
-                    _checkpoint = _combat.Tick(now, frame?.Time > start ? frame : null);
+                    _checkpoint = _combat.Tick(now, frame);
                     _monitor.Fast = _combat.FastSampling;
                     _monitor.ReadFacing = _combat.NeedsFacing;
                     _monitor.ReadCooldown = _combat.NeedsCooldown;
@@ -122,6 +130,22 @@ internal sealed class ServantSession : IDisposable
         {
             lock (_input) _combat.Pause(Environment.TickCount64);
         }
+    }
+
+    private void ReportWaiting(long now, ServantFrame? frame)
+    {
+        string? reason = frame == null || !frame.Fresh(now) ? "未获取到仆人出战的新画面" :
+            frame.HudHidden ? "未识别到游戏主界面" :
+            frame.Bond == null ? "生命之契读数不可靠，暂不按契量释放技能" : null;
+        if (reason == null)
+        {
+            _waitingSince = null;
+            return;
+        }
+        _waitingSince ??= now;
+        if (now - _waitingSince < 2000 || now < _nextWarning) return;
+        Logger.LogWarning("仆人特化：{Reason}，当前阶段 {Phase}", reason, _combat.Current);
+        _nextWarning = now + 10000;
     }
 
     // 只在下一条 TXT check 上调用。串行等待，不向外层追加检测，也不跳过尚未完成的交接。

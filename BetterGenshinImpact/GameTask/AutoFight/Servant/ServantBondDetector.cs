@@ -23,9 +23,24 @@ internal static class ServantBondDetector
             // 仅用于本帧。图标消失后不沿用上次采色。
             Cv2.InRange(rgb, new Scalar(c.Item0 - 14, c.Item1 - 16, c.Item2 - 16),
                 new Scalar(c.Item0 + 14, c.Item1 + 16, c.Item2 + 16), mask);
+            var calibrated = Measure(mask);
+            if (calibrated > 0) return calibrated;
         }
-        else Cv2.InRange(rgb, LowerRgb, UpperRgb, mask);
+        // 图标与契条可能受不同特效影响。固定色也必须通过双条校验。
+        Cv2.InRange(rgb, LowerRgb, UpperRgb, mask);
+        double? measured = Measure(mask);
+        if (measured != 0) return measured;
 
+        // 图标仍在、出现单边色带或血条不可见时，不能把识别失败当成空契放 Q。
+        if (color != null) return null;
+        var pixel = rgb.At<Vec3b>(12, 814 - Left);
+        bool health = red || pixel.Item1 >= 155 && pixel.Item2 < 125 &&
+            (pixel.Item1 > pixel.Item0 || pixel.Item0 >= 200);
+        return health ? 0 : null;
+    }
+
+    private static double? Measure(Mat mask)
+    {
         Span<int> upper = stackalloc int[Width];
         Span<int> lower = stackalloc int[Width];
         for (int x = 0; x < Width; x++)
@@ -36,14 +51,7 @@ internal static class ServantBondDetector
 
         var top = Band(upper);
         var bottom = Band(lower);
-        if (top == null && bottom == null)
-        {
-            // 图标仍在，或者血条不可见时，不能把识别失败当成空契放 Q。
-            var pixel = rgb.At<Vec3b>(12, 814 - Left);
-            bool health = red || pixel.Item1 >= 155 && pixel.Item2 < 125 &&
-                (pixel.Item1 > pixel.Item0 || pixel.Item0 >= 200);
-            return color == null && health ? 0 : null;
-        }
+        if (top == null && bottom == null) return 0;
 
         if (top is not { } a || bottom is not { } b || a.End < Width - 4 || b.End < Width - 4 ||
             Math.Abs(a.Start - b.Start) > 3 || Math.Abs(a.End - b.End) > 3 ||
@@ -69,18 +77,25 @@ internal static class ServantBondDetector
     // 从右端找连续色带。单行高光、短噪点不计，远离右端的孤立色带不参与长度累加。
     private static (int Start, int End, double Length)? Band(ReadOnlySpan<int> heights)
     {
+        Span<int> counts = stackalloc int[8]; // 每列最多采样 7 行
         int end = heights.Length;
         while (end > 0)
         {
             if (heights[end - 1] < 2) { end--; continue; }
-            int start = end, area = 0, height = 0;
+            counts.Clear();
+            int start = end, height = 0;
             while (start > 0 && heights[start - 1] >= 2)
             {
                 int h = heights[--start];
-                area += h;
-                height = Math.Max(height, h);
+                if (++counts[h] > counts[height]) height = h;
             }
-            if (end - start >= 6) return (start, end, (double)area / height);
+            if (end - start >= 6)
+            {
+                // 用最常见的厚度计算面积，避免单个亮点把整条的分母从 4 抬到 5。
+                int area = 0;
+                for (int h = 2; h < counts.Length; h++) area += counts[h] * Math.Min(h, height);
+                return (start, end, (double)area / height);
+            }
             end = start;
         }
         return null;
