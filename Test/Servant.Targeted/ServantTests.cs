@@ -1,0 +1,461 @@
+using System.Text.Json;
+using BetterGenshinImpact.GameTask.AutoFight;
+using BetterGenshinImpact.GameTask.AutoFight.Model;
+using BetterGenshinImpact.GameTask.AutoFight.Servant;
+using OpenCvSharp;
+using Xunit;
+
+namespace ServantTargeted;
+
+public class ServantTests
+{
+    [Fact]
+    public void OldConfigAndGroupSettingsRemainIndependentAcrossFights()
+    {
+        var global = JsonSerializer.Deserialize<AutoFightConfig>("""{"ArlecchinoAutoEnabled":true,"SkillCdForQ":15}""")!;
+        var group = new AutoFightConfig
+        {
+            ServantEnabled = true, ServantCollectOpening = true, ServantBeforeCheck = 0,
+            ServantNormal = "attack(0.2)", ServantSearch = "???", ServantCooldownForBurst = 8
+        };
+        var warnings = new List<string>();
+        var original = global.CreateServantOptions(warnings.Add);
+        var first = group.CreateServantOptions(warnings.Add);
+        Assert.True(global.ArlecchinoAutoEnabled);
+        Assert.Equal(15, global.SkillCdForQ);
+        Assert.False(global.ServantEnabled);
+        Assert.False(group.ArlecchinoAutoEnabled);
+        Assert.False(original.CollectOpening);
+        Assert.Equal(60, original.CollectBelow);
+        Assert.Equal(5, original.CooldownForBurst);
+        Assert.Equal(400, original.BeforeCheckMs);
+        Assert.Equal(135, original.TurnDegrees);
+        Assert.Single(warnings);
+        Assert.Equal(0, first.BeforeCheckMs);
+        Assert.Equal(8, first.CooldownForBurst);
+        Assert.Equal(ServantScript.Parse(ServantScript.Search), first.Search);
+        group.ServantNormal = "attack(0.3)";
+        Assert.Equal(200, first.Normal.Sum(step => step.Duration));
+        var restored = JsonSerializer.Deserialize<AutoFightConfig>(JsonSerializer.Serialize(group))!;
+        Assert.True(restored.ServantEnabled);
+        Assert.Equal(300, restored.CreateServantOptions(warnings.Add).Normal.Sum(step => step.Duration));
+    }
+
+    private sealed class Fight
+    {
+        public readonly List<(Button, Stroke)> Sent = [];
+        public readonly ServantCombat Combat;
+        public long Time;
+        public ServantFrame Frame = new(0, 80, 0, 0, false, SkillCdState.Ready, BurstReadyState.Unknown);
+
+        public Fight(bool openingCharge = false)
+        {
+            var options = new ServantOptions(ServantScript.Parse("w(0.1)"), ServantScript.Parse("a(0.2)"),
+                ServantScript.Parse(ServantScript.Search), openingCharge, 60, 5, 400, 135);
+            Combat = new(options, (key, stroke) => Sent.Add((key, stroke)));
+        }
+
+        public Checkpoint Tick(int elapsed = 5)
+        {
+            Time += elapsed;
+            return Combat.Tick(Time, Frame with { Time = Time });
+        }
+
+        public Checkpoint Until(Phase target)
+        {
+            for (int i = 0; i < 1500; i++)
+            {
+                var result = Tick();
+                if (Combat.Current == target) return result;
+                Assert.Equal(Checkpoint.None, result);
+            }
+            throw new Exception($"未进入 {target}，当前 {Combat.Current}");
+        }
+
+        public void OpenWithSkill()
+        {
+            Tick();
+            Frame = Frame with { Increases = 1 };
+            Assert.Equal(Checkpoint.OpeningHit, Tick());
+            Assert.Equal(Phase.OpeningSkill, Combat.Current);
+            Assert.Equal((Button.W, Stroke.Up), Sent.Last());
+            Assert.DoesNotContain((Button.Skill, Stroke.Press), Sent);
+            Tick(1500);
+            Assert.Equal((Button.Skill, Stroke.Press), Sent.Last());
+        }
+
+        public void ToProbe(double bond)
+        {
+            Frame = Frame with { Bond = bond };
+            Assert.Equal(Checkpoint.OpeningComplete, Until(Phase.Main));
+            Tick(1500);
+            Assert.Equal(Phase.Probe, Combat.Current);
+        }
+    }
+
+    [Theory]
+    [InlineData(0, 5d, false)]
+    [InlineData(0, 5.01, true)]
+    [InlineData(30, 10d, true)]
+    [InlineData(30.01, 25d, false)]
+    [InlineData(0, null, false)]
+    public void LowBondBurstOnlyAtMainBoundary(double bond, double? seconds, bool burst)
+    {
+        var f = new Fight();
+        f.Frame = f.Frame with { Skill = SkillCdState.Cooldown, Bond = bond, Seconds = seconds, Burst = BurstReadyState.Ready };
+        Assert.Equal(Checkpoint.OpeningComplete, f.Until(Phase.Main));
+        Assert.DoesNotContain((Button.Burst, Stroke.Press), f.Sent);
+        f.Tick(400);
+        Assert.Equal(burst, f.Sent.Contains((Button.Burst, Stroke.Press)));
+        Assert.DoesNotContain((Button.Skill, Stroke.Press), f.Sent);
+    }
+
+    [Fact]
+    public void EmergencyInterruptsOpeningAndBeatsLowBondEvenWithCoolingSkill()
+    {
+        var f = new Fight();
+        f.Tick();
+        f.Frame = f.Frame with { Red = true, Bond = 20, Seconds = 20, Skill = SkillCdState.Cooldown, Burst = BurstReadyState.Ready };
+        f.Tick();
+        Assert.Equal((Button.W, Stroke.Up), f.Sent[^2]);
+        Assert.Equal((Button.Skill, Stroke.Press), f.Sent[^1]);
+        f.Tick(100);
+        Assert.Equal((Button.Burst, Stroke.Press), f.Sent[^1]);
+        f.Frame = f.Frame with { Red = false, Burst = BurstReadyState.Cooldown };
+        f.Tick(150);
+        Assert.Equal(Phase.Recover, f.Combat.Current);
+        f.Tick(2000);
+        Assert.Equal(Phase.Normal, f.Combat.Current);
+        Assert.Single(f.Sent.Where(a => a.Item1 == Button.Burst));
+    }
+
+    [Theory]
+    [InlineData(true, 80, true)]
+    [InlineData(false, 60, false)]
+    [InlineData(false, 59, true)]
+    public void OpeningSkillRequiresConfirmationThenRespectsOption(bool enabled, double bond, bool expect)
+    {
+        var f = new Fight(enabled);
+        f.OpenWithSkill();
+        f.Tick(40);
+        Assert.False(f.Combat.Pending);
+        f.Frame = f.Frame with { Skill = SkillCdState.Cooldown, Bond = bond };
+        f.Tick(100);
+        Assert.True(f.Combat.Pending);
+        Assert.Equal(expect, f.Combat.Current == Phase.Collect);
+        Assert.NotNull(f.Combat.SkillConfirmedAt);
+    }
+
+    [Fact]
+    public void OpeningChargeOptionRunsBeforeMainLowBondBurst()
+    {
+        var f = new Fight(true);
+        f.OpenWithSkill();
+        f.Frame = f.Frame with { Burst = BurstReadyState.Ready, Skill = SkillCdState.Cooldown, Bond = 20, Seconds = 10 };
+        f.Tick(100);
+        Assert.Equal(Phase.Collect, f.Combat.Current);
+        Assert.DoesNotContain((Button.Burst, Stroke.Press), f.Sent);
+    }
+
+    [Fact]
+    public void NoPendingOnUnconfirmedSkill()
+    {
+        var f = new Fight(true);
+        f.OpenWithSkill();
+        f.Frame = f.Frame with { Skill = SkillCdState.Unknown };
+        f.Tick(950);
+        f.Frame = f.Frame with { Skill = SkillCdState.Cooldown };
+        f.Tick();
+        Assert.False(f.Combat.Pending);
+    }
+
+    [Fact]
+    public void FailedCollectionRetriesOnceWithOneNormalInBetween()
+    {
+        var f = new Fight(true);
+        f.OpenWithSkill();
+        f.Frame = f.Frame with { Skill = SkillCdState.Cooldown };
+        f.Tick(100);
+        f.Until(Phase.Main);
+        Assert.False(f.Combat.Pending);
+        Assert.Equal(2, f.Sent.Count(s => s == (Button.Attack, Stroke.Down)));
+        Assert.Single(f.Sent.Where(s => s == (Button.A, Stroke.Down)));
+        Assert.True(f.Combat.WeaponAvailable(f.Time));
+    }
+
+    [Fact]
+    public void SuccessfulChargeWaitsForObservationAndTracksWeaponWindow()
+    {
+        var f = new Fight(true);
+        f.OpenWithSkill();
+        f.Frame = f.Frame with { Skill = SkillCdState.Cooldown };
+        f.Tick(100);
+        f.Tick();
+        f.Tick(450);
+        f.Frame = f.Frame with { Increases = 2 };
+        f.Tick(149);
+        Assert.True(f.Combat.Pending);
+        f.Tick(1);
+        Assert.False(f.Combat.Pending);
+        Assert.False(f.Combat.WeaponAvailable(f.Time + 13999));
+        Assert.True(f.Combat.WeaponAvailable(f.Time + 14000));
+    }
+
+    [Fact]
+    public void RedInterruptsProbeEvenWhileHoldingTwoKeys()
+    {
+        var f = new Fight();
+        f.ToProbe(80);
+        f.Tick();
+        f.Tick(200);
+        f.Frame = f.Frame with { Red = true, Burst = BurstReadyState.Ready };
+        f.Tick();
+        Assert.Contains((Button.W, Stroke.Up), f.Sent);
+        Assert.Contains((Button.Attack, Stroke.Up), f.Sent);
+        Assert.Equal((Button.Skill, Stroke.Press), f.Sent[^1]);
+    }
+
+    [Fact]
+    public void SingleMissingHudFrameDoesNotConfirmBurst()
+    {
+        var f = new Fight();
+        f.OpenWithSkill();
+        f.Frame = f.Frame with { Burst = BurstReadyState.Ready, Skill = SkillCdState.Cooldown, Bond = 20, Seconds = 10 };
+        f.Tick(100);
+        f.Frame = f.Frame with { HudHidden = true, Bond = null, Burst = BurstReadyState.Unknown };
+        f.Tick(100);
+        Assert.True(f.Combat.Pending);
+        f.Tick(150);
+        Assert.Equal(Phase.Recover, f.Combat.Current);
+        Assert.False(f.Combat.Pending);
+    }
+
+    [Fact]
+    public void FailedBurstPreservesPendingAndDoesNotSpam()
+    {
+        var f = new Fight();
+        f.OpenWithSkill();
+        f.Frame = f.Frame with { Burst = BurstReadyState.Ready, Skill = SkillCdState.Cooldown, Bond = 20, Seconds = 10 };
+        f.Tick(100);
+        Assert.True(f.Combat.Pending);
+        Assert.Equal(Phase.ConfirmBurst, f.Combat.Current);
+        f.Tick(810);
+        f.Tick();
+        Assert.True(f.Combat.Pending);
+        Assert.Single(f.Sent.Where(s => s.Item1 == Button.Burst));
+    }
+
+    [Fact]
+    public void ProbeIncreaseGoesStraightToSkillAndDoesNotApplyOpeningOption()
+    {
+        var f = new Fight(true);
+        f.ToProbe(80);
+        f.Frame = f.Frame with { Increases = 1 };
+        Assert.Equal(Checkpoint.None, f.Until(Phase.Skill));
+        f.Tick();
+        f.Frame = f.Frame with { Skill = SkillCdState.Cooldown };
+        f.Tick(100);
+        Assert.True(f.Combat.Pending);
+        Assert.Equal(Phase.Normal, f.Combat.Current);
+    }
+
+    [Fact]
+    public void HighOnlyDecreaseInterruptsAndHandsOffBeforeSkill()
+    {
+        var f = new Fight();
+        f.ToProbe(31);
+        f.Until(Phase.High);
+        f.Frame = f.Frame with { Increases = 1 };
+        f.Tick();
+        Assert.Equal(Phase.High, f.Combat.Current);
+        f.Frame = f.Frame with { Decreases = 1 };
+        Assert.Equal(Checkpoint.TargetFound, f.Tick());
+        Assert.Equal((Button.A, Stroke.Up), f.Sent[^1]);
+        Assert.Equal(Phase.Skill, f.Combat.Current);
+        f.Tick(1500);
+        Assert.Equal((Button.Skill, Stroke.Press), f.Sent[^1]);
+    }
+
+    [Theory]
+    [InlineData(80)]
+    [InlineData(30)]
+    public void MissRequiresOneNormalBeforeNextProbe(double bond)
+    {
+        var f = new Fight();
+        f.ToProbe(bond);
+        f.Frame = f.Frame with { Facing = new(0, 0) };
+        Assert.Equal(Checkpoint.Miss, f.Until(Phase.Main));
+        Assert.Equal(bond <= 30 ? 3 : 0, f.Sent.Count(s => s.Item1 == Button.Drop));
+        f.Tick(1500);
+        Assert.Equal(Phase.Normal, f.Combat.Current);
+        f.Until(Phase.Probe);
+        Assert.DoesNotContain((Button.Skill, Stroke.Press), f.Sent);
+    }
+
+    [Fact]
+    public void SearchRequiresTwoRealTurnsBeforeHandoff()
+    {
+        var f = new Fight();
+        f.ToProbe(30);
+        f.Until(Phase.Search);
+        foreach (int angle in new[] { 134, 135, 180 })
+        {
+            f.Frame = f.Frame with { Facing = new(0, 0), Increases = 1, Decreases = 1 };
+            f.Until(Phase.Strike);
+            f.Frame = f.Frame with { Facing = new(angle, 0) };
+            f.Until(Phase.Evaluate);
+            Assert.Equal(angle == 180 ? Checkpoint.TargetFound : Checkpoint.None, f.Tick());
+        }
+        Assert.Equal(Phase.Skill, f.Combat.Current);
+        Assert.DoesNotContain((Button.Skill, Stroke.Press), f.Sent);
+        f.Tick(400);
+        Assert.Equal((Button.Skill, Stroke.Press), f.Sent[^1]);
+        Assert.False(ServantSearch.Turned(179, -179, 135));
+        var diagonal = ServantSearch.ReverseMove(new(-45, 0));
+        Assert.Equal(new[] { Button.S, Button.D }, diagonal.Where(s => s.Stroke == Stroke.Down).Select(s => s.Button));
+    }
+
+    [Fact]
+    public void ReturnDropsActionAndNeverReopens()
+    {
+        var f = new Fight();
+        f.Tick();
+        Assert.Equal(Checkpoint.Returned, f.Combat.Returned());
+        Assert.Equal((Button.W, Stroke.Up), f.Sent.Last());
+        f.Frame = f.Frame with { Bond = null, Increases = 4 };
+        f.Tick(2000);
+        Assert.Equal(Phase.Main, f.Combat.Current);
+        f.Frame = f.Frame with { Bond = 40 };
+        f.Tick();
+        Assert.Equal(Phase.Probe, f.Combat.Current);
+    }
+
+    [Fact]
+    public void TimeoutReleasesHeldKeysAndResumesRemainingTime()
+    {
+        var f = new Fight();
+        f.Tick();
+        f.Combat.Timeout(f.Time + 60);
+        f.Frame = f.Frame with { Increases = 3 };
+        Assert.Equal((Button.W, Stroke.Up), f.Sent.Last());
+        f.Tick(1500);
+        Assert.Equal((Button.W, Stroke.Down), f.Sent.Last());
+        Assert.Equal(Checkpoint.OpeningComplete, f.Tick(40));
+        Assert.Equal(Phase.Main, f.Combat.Current);
+    }
+
+    [Fact]
+    public void CheckRequestsAreConsumedOnceAndKeepOriginalPostDelayIndependent()
+    {
+        var gate = new ServantCheckGate(400);
+        Assert.False(gate.Take());
+        Parallel.For(0, 10, _ => gate.Request());
+        int grants = 0;
+        Parallel.For(0, 10, _ => { if (gate.Take()) Interlocked.Increment(ref grants); });
+        Assert.Equal(1, grants);
+        Assert.Equal(400, gate.Earliest(0));
+        gate.Started(400);
+        Assert.Equal(1900, gate.Earliest(800));
+        Assert.Equal(0, new ServantCheckGate(0).Earliest(0));
+    }
+
+    [Fact]
+    public void CoolingSkillDoesNotCreatePendingAfterEmergency()
+    {
+        var f = new Fight();
+        f.Frame = f.Frame with { Red = true, Skill = SkillCdState.Cooldown, Burst = BurstReadyState.Ready };
+        f.Tick();
+        f.Tick(100);
+        Assert.False(f.Combat.Pending);
+    }
+
+    [Fact]
+    public void EmergencyPreemptsPendingLowBondAndClearsOnlyAfterConfirmation()
+    {
+        var f = new Fight();
+        f.OpenWithSkill();
+        f.Frame = f.Frame with { Skill = SkillCdState.Cooldown };
+        f.Tick(100);
+        f.Frame = f.Frame with { Red = true, Bond = 0, Burst = BurstReadyState.Ready, Seconds = 20 };
+        f.Tick();
+        Assert.True(f.Combat.Pending);
+        Assert.Single(f.Sent.Where(s => s.Item1 == Button.Skill));
+        Assert.Equal((Button.Burst, Stroke.Press), f.Sent.Last());
+        f.Frame = f.Frame with { Burst = BurstReadyState.Cooldown };
+        f.Tick(120);
+        Assert.False(f.Combat.Pending);
+    }
+
+    [Fact]
+    public void PausedProbeDoesNotReenterOrRepressWhileHudUnknown()
+    {
+        var f = new Fight();
+        f.ToProbe(42);
+        f.Tick();
+        f.Frame = f.Frame with { Bond = null };
+        f.Tick(10);
+        Assert.Equal((Button.W, Stroke.Up), f.Sent.Last());
+        f.Tick(1000);
+        Assert.Equal(2, f.Sent.Count(a => a == (Button.W, Stroke.Down)));
+        f.Frame = f.Frame with { Bond = 42 };
+        f.Tick(10);
+        Assert.Equal(Phase.Probe, f.Combat.Current);
+        f.Until(Phase.High);
+        Assert.Equal(2, f.Sent.Count(a => a == (Button.Attack, Stroke.Down)));
+    }
+
+    [Fact]
+    public void FrameIdentityConfirmationExpiryAndRebase()
+    {
+        var tracker = new ServantObservation();
+        ServantFrame Read(long t, double? value) => tracker.Observe(t, value, true, SkillCdState.Unknown, BurstReadyState.Unknown);
+        Assert.True(tracker.NewFrame(42));
+        Read(0, 0);
+        Assert.False(tracker.NewFrame(42));
+        Assert.Equal(1, Read(20, 25).Increases);
+        Assert.Equal(0, Read(50, 23.5).Decreases);
+        Assert.Equal(1, Read(70, 23).Decreases);
+        Assert.False(Read(99, 23).Red);
+        var stable = Read(100, 23);
+        Assert.True(stable.Red);
+        Assert.False(stable.Fresh(350));
+        Assert.Null(Read(350, null).Bond);
+        Assert.Equal(1, Read(380, 100).Increases);
+        Read(390, 102);
+        tracker.TrackFrom(100);
+        Assert.Equal(1, Read(400, 102).Increases);
+        Assert.Null(tracker.LastChange);
+    }
+
+    [Fact]
+    public void EmptyHealthAndNoiseAreDistinctFromUnknown()
+    {
+        using var image = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.All(0));
+        Assert.Null(ServantBondDetector.Read(image, false));
+        image.Set(1010, 814, new Vec3b(34, 215, 150));
+        var pink = new Scalar(140, 144, 255);
+        Cv2.Rectangle(image, new Rect(880, 1005, 110, 1), pink, -1);
+        Cv2.Rectangle(image, new Rect(830, 1006, 5, 3), pink, -1);
+        Assert.Equal(0d, ServantBondDetector.Read(image, false));
+        Cv2.Rectangle(image, new Rect(880, 1005, 110, 4), pink, -1);
+        Assert.Equal(100d, ServantBondDetector.Read(image, false));
+        Assert.Equal(5.5 * 200 / 220, ServantObservation.Measure([4, 4, 4, 4, 4, 2]), 5);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("AAAA")]
+    [InlineData("keydown(w),wait(1)")]
+    [InlineData("keyup(w)")]
+    [InlineData("attack(-1)")]
+    [InlineData("w(0.1) e")]
+    public void InvalidScriptFallsBackIndividually(string invalid)
+    {
+        var warnings = new List<string>();
+        var steps = ServantScript.Load("开场", invalid, ServantScript.Opening, warnings.Add);
+        Assert.Equal(1470, steps.Sum(s => s.Duration));
+        Assert.Equal(1960, ServantScript.Parse(ServantScript.Normal).Sum(s => s.Duration));
+        Assert.Equal(250, ServantScript.Load("索敌", "attack(0.2)\ns(0.05)", ServantScript.Search, warnings.Add).Sum(s => s.Duration));
+        Assert.Single(warnings);
+    }
+}

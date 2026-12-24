@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsTestProject>true</IsTestProject>
+    <IsPackable>false</IsPackable>
+    <Fight>../../BetterGenshinImpact/GameTask/AutoFight</Fight>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.8.0" />
+    <PackageReference Include="xunit" Version="2.6.6" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.5.6" />
+    <PackageReference Include="OpenCvSharp4.Windows" Version="4.11.0.20250507" />
+    <PackageReference Include="OpenCvSharp4.official.runtime.linux-x64.slim" Version="4.13.0.20260627" Condition="$([MSBuild]::IsOSPlatform('Linux'))" />
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.2.2" />
+    <Compile Include="$(Fight)/AutoFightConfig.cs" />
+    <Compile Include="$(Fight)/Model/SkillCdState.cs;$(Fight)/Model/BurstReadyState.cs" />
+    <Compile Include="$(Fight)/Servant/*.cs" Exclude="$(Fight)/Servant/ServantMonitor.cs;$(Fight)/Servant/ServantSession.cs" />
+  </ItemGroup>
+</Project>

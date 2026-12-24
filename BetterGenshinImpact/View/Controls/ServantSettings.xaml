@@ -1,0 +1,83 @@
+<UserControl x:Class="BetterGenshinImpact.View.Controls.ServantSettings"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:i18n="clr-namespace:BetterGenshinImpact.Service.I18n"
+             xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml">
+    <UserControl.Resources>
+        <Style x:Key="ValueBox" TargetType="ui:NumberBox" BasedOn="{StaticResource {x:Type ui:NumberBox}}">
+            <Setter Property="Width" Value="110" />
+            <Setter Property="DockPanel.Dock" Value="Right" />
+            <Setter Property="Margin" Value="12,0,0,0" />
+            <Setter Property="ClearButtonEnabled" Value="False" />
+            <Setter Property="SpinButtonPlacementMode" Value="Inline" />
+        </Style>
+        <Style x:Key="ScriptBox" TargetType="TextBox">
+            <Setter Property="AcceptsReturn" Value="True" />
+            <Setter Property="VerticalScrollBarVisibility" Value="Auto" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+            <Setter Property="MinHeight" Value="60" />
+            <Setter Property="MaxHeight" Value="140" />
+            <Setter Property="Margin" Value="0,4,0,0" />
+        </Style>
+    </UserControl.Resources>
+    <StackPanel Margin="0,12,12,0">
+        <DockPanel>
+            <ui:ToggleSwitch DockPanel.Dock="Right" Margin="12,0,0,0" VerticalAlignment="Center"
+                             IsChecked="{Binding ServantEnabled, Mode=TwoWay}" />
+            <StackPanel>
+                <ui:TextBlock Text="{i18n:T 仆人普攻自动 EQ（二命及以上）}" />
+                <ui:TextBlock Foreground="{DynamicResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"
+                              Text="{i18n:T '启用自动检测战斗结束，并在 TXT 中写入「仆人 attack(10),check」。此组合优先使用仆人特化，低契放 Q 不受「红血才放 Q」限制。'}" />
+            </StackPanel>
+        </DockPanel>
+        <StackPanel IsEnabled="{Binding ServantEnabled}">
+            <DockPanel Margin="0,8,0,0">
+                <ui:NumberBox Style="{StaticResource ValueBox}" Minimum="1" Maximum="200" SmallChange="1"
+                              Value="{Binding ServantCollectBelow, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                <ui:TextBlock VerticalAlignment="Center" TextWrapping="Wrap"
+                              Text="{i18n:T 放 E 后，生命之契低于此值时重击收契（1～200%）}" />
+            </DockPanel>
+            <DockPanel Margin="0,8,0,0">
+                <ui:NumberBox Style="{StaticResource ValueBox}" Minimum="0" Maximum="30" SmallChange="1"
+                              Value="{Binding ServantCooldownForBurst, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                <ui:TextBlock VerticalAlignment="Center" TextWrapping="Wrap"
+                              Text="{i18n:T 生命之契不超过 30% 时，E 剩余冷却大于此值才放 Q（秒）}" />
+            </DockPanel>
+            <DockPanel Margin="0,8,0,0">
+                <ui:ToggleSwitch DockPanel.Dock="Right" IsChecked="{Binding ServantCollectOpening, Mode=TwoWay}" />
+                <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 开局首个 E 后接重击}" />
+            </DockPanel>
+            <DockPanel Margin="0,8,0,0">
+                <ui:NumberBox Style="{StaticResource ValueBox}" Minimum="0" Maximum="10" SmallChange="0.1"
+                              Value="{Binding ServantBeforeCheck, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 检查战斗结束时按 L 前等待（秒）}" />
+            </DockPanel>
+            <DockPanel Margin="0,8,0,0">
+                <ui:NumberBox Style="{StaticResource ValueBox}" Minimum="1" Maximum="180" SmallChange="1"
+                              Value="{Binding ServantTurnDegrees, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 低契索敌最小转身角度（度，三轮中至少两轮达标）}" />
+            </DockPanel>
+            <Expander Margin="0,10,0,0" Header="{i18n:T 仆人动作脚本}" HorizontalContentAlignment="Stretch">
+                <StackPanel Margin="0,6,0,0">
+                    <ui:TextBlock TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                  Text="{i18n:T 支持 mousedown、mouseup、wait(秒)、attack(秒)、keydown(w)、keyup(w) 和 w(秒)。方向键可用 WASD，动作以逗号、空格或换行分隔。修改从下一场战斗生效。脚本为空或语法错误时，单独回退为默认动作并记录日志。}" />
+                    <DockPanel Margin="0,10,0,0">
+                        <ui:Button DockPanel.Dock="Right" Content="{i18n:T 恢复默认}" Click="ResetOpening" />
+                        <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 开场普攻（每场一次）}" />
+                    </DockPanel>
+                    <TextBox Style="{StaticResource ScriptBox}" Text="{Binding ServantOpening, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                    <DockPanel Margin="0,10,0,0">
+                        <ui:Button DockPanel.Dock="Right" Content="{i18n:T 恢复默认}" Click="ResetNormal" />
+                        <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 主循环普攻单元}" />
+                    </DockPanel>
+                    <TextBox Style="{StaticResource ScriptBox}" Text="{Binding ServantNormal, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                    <DockPanel Margin="0,10,0,0">
+                        <ui:Button DockPanel.Dock="Right" Content="{i18n:T 恢复默认}" Click="ResetSearch" />
+                        <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 索敌判断单元（自动反向移动并按 X 后执行）}" />
+                    </DockPanel>
+                    <TextBox Style="{StaticResource ScriptBox}" Text="{Binding ServantSearch, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                </StackPanel>
+            </Expander>
+        </StackPanel>
+    </StackPanel>
+</UserControl>

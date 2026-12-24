@@ -752,6 +752,7 @@ public class AutoFightTask : ISoloTask
         using var cts2 = new CancellationTokenSource();
         using var fightCancellationRegistration = ct.Register(cts2.Cancel);
 
+        using var servant = Servant.ServantSession.Create(_taskParam, combatScenes, combatCommands, cts2.Token);
         combatScenes.BeforeTask(cts2.Token, _taskParam);
         // 注入阿蕾奇诺红血门控开关到每个角色（让 Avatar.KeyPress/UseBurst 读到当前配置组/独立任务的开关值，
         // 而非全局 AutoFightConfig；修复"配置组开关失效"问题）。
@@ -790,6 +791,7 @@ public class AutoFightTask : ISoloTask
         var canBeSkippedAvatarNames = combatScenes.UpdateActionSchedulerByCd(_taskParam.ActionSchedulerByCd)
             .Where(s => commandAvatarNames.Contains(s)).WhereNotNull().ToList();
         
+        if (servant != null) canBeSkippedAvatarNames.Remove("阿蕾奇诺");
         //所有角色是否都可被跳过
         var allCanBeSkipped = commandAvatarNames.All(a => canBeSkippedAvatarNames.Contains(a));
         
@@ -996,7 +998,7 @@ public class AutoFightTask : ISoloTask
                 {
                     // 通用版循环：距离触发 + 时间触发并存
                     var rotateFindEnemyEnabled = _taskParam.FinishDetectConfig.RotateFindEnemyEnabled;
-                    var timeTriggerEnabled = _taskParam.FinishDetectConfig.ReturnToFightPointTimeTriggerEnabled;
+                    var timeTriggerEnabled = servant == null && _taskParam.FinishDetectConfig.ReturnToFightPointTimeTriggerEnabled;
                     var intervalMs = _taskParam.FinishDetectConfig.ReturnToFightPointIntervalMs;
                     var triggerDistance = _taskParam.FinishDetectConfig.ReturnToFightPointTriggerDistance;
                     var stopDistance = _taskParam.FinishDetectConfig.ReturnToFightPointStopDistance;
@@ -1017,7 +1019,7 @@ public class AutoFightTask : ISoloTask
                         _returnLoopCts = CancellationTokenSource.CreateLinkedTokenSource(cts2.Token);
                         _generalReturnLoopTask = Task.Run(() => GeneralReturnToFightPointLoopAsync(
                             _returnLoopCts.Token, intervalMs, triggerDistance, stopDistance,
-                            timeTriggerEnabled, timeTriggerSeconds, rotateFindEnemyEnabled), _returnLoopCts.Token);
+                            timeTriggerEnabled, timeTriggerSeconds, rotateFindEnemyEnabled, servant), _returnLoopCts.Token);
                     }
                     else
                     {
@@ -1107,6 +1109,17 @@ public class AutoFightTask : ISoloTask
                         var command = combatCommands[i];
                         var lastCommand = i == 0 ? command : combatCommands[i - 1];
                         
+                        // 先交接 TXT check，避免在攻击与检查之间切人或插入其他动作。
+                        if (servant?.IsCheck(command) == true)
+                        {
+                            if (!await servant.PrepareCheckAsync()) break;
+                            fightEndFlag = await CheckFightFinish(0, detectDelayTime, cts2.Token, combatScenes.SelectAvatar(command.Name));
+                            countFight++;
+                            if (fightEndFlag || FightEndTotoly) break;
+                            lastFightName = command.Name;
+                            continue;
+                        }
+
                         #region 盾奶位技能优先和自动EQ功能
                         
                         // var skipModel = guardianAvatar != null && ((lastFightName != command.Name) || (guardianAvatar.IsSkillReady()));
@@ -1432,6 +1445,14 @@ public class AutoFightTask : ISoloTask
                         
                         #endregion
                         
+                        // 盾奶位处理仍走上方原流程。成对的特化普攻不触发通用命令前和轮末补检。
+                        if (avatar != null && servant?.IsAttack(command) == true)
+                        {
+                            servant.Attack(command, avatar);
+                            lastFightName = command.Name;
+                            continue;
+                        }
+
                         #region 初始寻敌处理
 
                         if ( _finishDetectConfig.RotateFindEnemyEnabled && i == 0 && _taskParam.IsFirstCheck)
@@ -3809,7 +3830,8 @@ public class AutoFightTask : ISoloTask
         double stopDistance,
         bool timeTriggerEnabled,
         int timeTriggerSeconds,
-        bool rotateFindEnemyEnabled)
+        bool rotateFindEnemyEnabled,
+        Servant.ServantSession? servant)
     {
         const int distanceTolerance = 2;  // 触发 / 停止判定连续命中次数容差，过滤位置识别瞬时误差
         var lastReturnAt = DateTime.MinValue;
@@ -3998,6 +4020,7 @@ public class AutoFightTask : ISoloTask
                     AutoFightTask.EnterReturnToFightPoint();
                     try
                     {
+                        servant?.InterruptForReturn();
                         // 每轮新建 PathExecutor，传入 linked CTS Token 以便 FightEndTotoly 时立即打断
                         var movePathExecutor = new PathExecutor(moveCts.Token) { ReturnPositionScope = returnPosition };
                         await movePathExecutor.MoveTo(fightWaypoint,

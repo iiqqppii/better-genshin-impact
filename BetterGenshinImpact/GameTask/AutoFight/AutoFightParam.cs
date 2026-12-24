@@ -177,8 +177,11 @@ public class AutoFightParam : BaseTaskParam
         ApplyConfig(TaskContext.Instance().Config.AutoFightConfig);
     }
 
+    internal AutoFightConfig? ServantConfig { get; private set; }
+
     private void ApplyConfig(AutoFightConfig autoFightConfig)
     {
+        ServantConfig = autoFightConfig;
         Timeout = autoFightConfig.Timeout;
         FightFinishDetectEnabled = autoFightConfig.FightFinishDetectEnabled;
         PickDropsAfterFightEnabled = autoFightConfig.PickDropsAfterFightEnabled;

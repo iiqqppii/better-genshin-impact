@@ -1577,6 +1577,7 @@
                                              Margin="0,0,12,0"
                                              IsChecked="{Binding Config.AutoFightConfig.ArlecchinoAutoEnabled, Mode=TwoWay}" />
                         </Grid>
+                        <controls:ServantSettings DataContext="{Binding Config.AutoFightConfig}" />
                         
                         <Grid Margin="0,12,0,0">
                             <Grid.ColumnDefinitions>
