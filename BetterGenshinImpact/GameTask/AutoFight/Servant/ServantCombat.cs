@@ -9,13 +9,15 @@ internal enum Phase
     Skill, Collect, RetryNormal, RetryCollect, Emergency, ConfirmBurst, Recover
 }
 
-internal enum Checkpoint { None, OpeningComplete, OpeningHit, TargetFound, Miss, Timeout, Returned }
+internal enum Checkpoint { None, OpeningComplete, OpeningHit, TargetFound, Miss, Quiet, Returned }
 
-/// <summary>战斗线程独占。一场一个实例，TXT check 只分隔执行时间片，阶段与脚本游标跨片保存。</summary>
+/// <summary>战斗线程独占。一场一个实例，仅通过 TXT check 交接并保存续接阶段。</summary>
 internal sealed class ServantCombat(ServantOptions options, Action<Button, Stroke> send)
 {
     private readonly ServantSequence _sequence = new(send);
-    private int _increases, _decreases;
+    private ServantFrame _actionStart = null!; // 进入各脚本时的不可变快照
+    private long? _normalSince;
+    private bool _quietDue;
     private int _rounds, _hits;
     private double _beforeAttack;
     private long _since;
@@ -28,7 +30,6 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     private bool _openingSkill;
     private bool _needNormal;
     private bool _started;
-    private bool _resumeCounters;
     private long? _weaponAt;
 
     public Phase Current { get; private set; } = Phase.Opening;
@@ -39,16 +40,21 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     public bool FastSampling => Current is Phase.Probe or Phase.Collect or Phase.RetryCollect || _confirmSkill.HasValue;
     public bool NeedsCooldown => Current is Phase.Main or Phase.Normal or Phase.Emergency || _confirmSkill.HasValue;
 
-    public void Pause(long now) => _sequence.Pause(now);
-
-    public void Timeout(long now)
+    public void Pause(long now)
     {
+        _normalSince = null;
         _sequence.Pause(now);
-        _resumeCounters = true;
+    }
+
+    private void EndNormalRun()
+    {
+        _normalSince = null;
+        _quietDue = false;
     }
 
     public Checkpoint Returned()
     {
+        EndNormalRun();
         _sequence.Stop();
         _started = true;
         _confirmSkill = null;
@@ -59,8 +65,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     private void Begin(Phase phase, ServantFrame frame, Step[] steps)
     {
         Current = phase;
-        _increases = frame.Increases;
-        _decreases = frame.Decreases;
+        _actionStart = frame;
         _sequence.Start(steps);
     }
 
@@ -117,9 +122,17 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         Current = Phase.ConfirmBurst;
     }
 
-    public Checkpoint Tick(long now, ServantFrame f)
+    public Checkpoint Tick(long now, ServantFrame? frame)
     {
-        if (!f.Fresh(now))
+        var result = Advance(now, frame);
+        if (result != Checkpoint.None || Current is not (Phase.Main or Phase.Normal))
+            EndNormalRun();
+        return result;
+    }
+
+    private Checkpoint Advance(long now, ServantFrame? f)
+    {
+        if (f == null || !f.Fresh(now))
         {
             Pause(now);
             return Checkpoint.None;
@@ -171,13 +184,6 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
             Pause(now);
             return Checkpoint.None;
         }
-        if (_resumeCounters)
-        {
-            // TXT 检查或切人期间的变化不能算作被中断的攻击命中。
-            _increases = f.Increases;
-            _decreases = f.Decreases;
-            _resumeCounters = false;
-        }
         if (!_started)
         {
             _started = true;
@@ -187,7 +193,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         switch (Current)
         {
             case Phase.Opening:
-                if (f.Skill == SkillCdState.Ready && (f.Increases > _increases || f.Decreases > _decreases))
+                if (f.Skill == SkillCdState.Ready && (f.Increases > _actionStart.Increases || f.Decreases > _actionStart.Decreases))
                     return Handoff(Checkpoint.OpeningHit, Phase.OpeningSkill);
                 if (_sequence.Complete(now)) return Handoff(Checkpoint.OpeningComplete, Phase.Main);
                 break;
@@ -202,15 +208,20 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
                     Begin(Phase.Normal, f, options.Normal);
                 break;
             case Phase.Normal:
+                // 连续的短普攻单元共用时间窗。检测只读后台结果，不为等契变化暂停动作。
+                _normalSince ??= now;
+                _quietDue |= f.QuietDuring(_normalSince.Value);
                 if (_sequence.Complete(now))
                 {
                     _needNormal = false;
+                    // 续接走普攻循环入口，避免连续静止时永远没有机会检查 Q、收契和 E。
+                    if (_quietDue) return Handoff(Checkpoint.Quiet, Phase.Main);
                     Current = Phase.Main;
                 }
                 break;
             case Phase.Probe:
                 if (!_sequence.Complete(now)) break;
-                if (f.Increases > _increases)
+                if (f.Increases > _actionStart.Increases)
                 {
                     _weaponAt = now;
                     Current = Phase.Skill;
@@ -224,7 +235,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
                 }
                 break;
             case Phase.High:
-                if (f.Decreases > _decreases) return Handoff(Checkpoint.TargetFound, Phase.Skill);
+                if (f.Decreases > _actionStart.Decreases) return Handoff(Checkpoint.TargetFound, Phase.Skill);
                 if (_sequence.Complete(now)) return Handoff(Checkpoint.Miss, Phase.Main);
                 break;
             case Phase.Search:
@@ -244,7 +255,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
             case Phase.Collect:
             case Phase.RetryCollect:
                 if (!_sequence.Complete(now)) break;
-                if (f.Increases > _increases) _weaponAt = now;
+                if (f.Increases > _actionStart.Increases) _weaponAt = now;
                 else if (Current == Phase.Collect)
                 {
                     Begin(Phase.RetryNormal, f, options.Normal);

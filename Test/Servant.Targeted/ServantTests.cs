@@ -331,12 +331,11 @@ public class ServantTests
     }
 
     [Fact]
-    public void TimeoutReleasesHeldKeysAndResumesRemainingTime()
+    public void PauseReleasesHeldKeysAndResumesRemainingTime()
     {
         var f = new Fight();
         f.Tick();
-        f.Combat.Timeout(f.Time + 60);
-        f.Frame = f.Frame with { Increases = 3 };
+        f.Combat.Pause(f.Time + 60);
         Assert.Equal((Button.W, Stroke.Up), f.Sent.Last());
         f.Tick(1500);
         Assert.Equal((Button.W, Stroke.Down), f.Sent.Last());
@@ -422,9 +421,12 @@ public class ServantTests
         Assert.Null(Read(350, null).Bond);
         Assert.Equal(1, Read(380, 100).Increases);
         Read(390, 102);
-        tracker.TrackFrom(100);
-        Assert.Equal(1, Read(400, 102).Increases);
-        Assert.Null(tracker.LastChange);
+        var change = Read(400, 102);
+        Assert.Equal(2, change.Increases);
+        Assert.Equal(100d, change.PreviousBond);
+        Assert.Equal(400, change.LastChange);
+        tracker.Reset();
+        Assert.Null(Read(410, 35).LastChange);
     }
 
     [Fact]
@@ -437,9 +439,10 @@ public class ServantTests
         Cv2.Rectangle(image, new Rect(880, 1005, 110, 1), pink, -1);
         Cv2.Rectangle(image, new Rect(830, 1006, 5, 3), pink, -1);
         Assert.Equal(0d, ServantBondDetector.Read(image, false));
-        Cv2.Rectangle(image, new Rect(880, 1005, 110, 4), pink, -1);
+        Cv2.Rectangle(image, new Rect(1000, 999, 110, 4), pink, -1);
+        Assert.Null(ServantBondDetector.Read(image, false));
+        Cv2.Rectangle(image, new Rect(1000, 1016, 110, 4), pink, -1);
         Assert.Equal(100d, ServantBondDetector.Read(image, false));
-        Assert.Equal(5.5 * 200 / 220, ServantObservation.Measure([4, 4, 4, 4, 4, 2]), 5);
     }
 
     [Theory]

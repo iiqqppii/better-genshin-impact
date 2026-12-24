@@ -1,0 +1,236 @@
+using BetterGenshinImpact.GameTask.AutoFight.Model;
+using BetterGenshinImpact.GameTask.AutoFight.Servant;
+using OpenCvSharp;
+using Xunit;
+
+namespace ServantTargeted;
+
+public class ServantTrackingTests
+{
+    // 同一条后台采样流跨过动作和 TXT 检查。用 10 ms 步进模拟读屏及战斗线程。
+    private sealed class Run(string normal)
+    {
+        public readonly ServantObservation Tracker = new();
+        public readonly List<(Button, Stroke)> Keys = [];
+        private ServantCombat? _combat;
+        public ServantCombat Combat => _combat ??= new(new ServantOptions(
+            ServantScript.Parse("wait(0.1)"), ServantScript.Parse(normal),
+            ServantScript.Parse(ServantScript.Search), false, 60, 5, 400, 135),
+            (button, stroke) => Keys.Add((button, stroke)));
+
+        public long Now;
+        public SkillCdState Skill = SkillCdState.Cooldown;
+        public ServantFrame Read(double? bond = 80) =>
+            Tracker.Observe(Now, bond, false, Skill, BurstReadyState.Unknown);
+
+        public Checkpoint Advance(int duration, double? bond = 80)
+        {
+            for (int i = 0; i < duration; i += 10)
+            {
+                Now += 10;
+                var result = Combat.Tick(Now, Read(bond));
+                if (result != Checkpoint.None) return result;
+            }
+            return Checkpoint.None;
+        }
+
+        public void Start()
+        {
+            Assert.Equal(Checkpoint.OpeningComplete, Advance(110));
+            Assert.Equal(Checkpoint.None, Advance(20));
+            Assert.Equal(Phase.Normal, Combat.Current);
+        }
+    }
+
+    [Fact]
+    public void OverTenSecondsWithChangesNeverStopsOrChecks()
+    {
+        var run = new Run("w(12)");
+        run.Start();
+        for (int i = 0; i < 11; i++)
+            Assert.Equal(Checkpoint.None, run.Advance(1000, i % 2 == 0 ? 70 : 80));
+        Assert.Equal(Phase.Normal, run.Combat.Current);
+        Assert.Equal((Button.W, Stroke.Down), Assert.Single(run.Keys));
+        Assert.Equal(Checkpoint.None, run.Advance(1000, 80));
+        Assert.Equal((Button.W, Stroke.Up), run.Keys.Last());
+    }
+
+    [Fact]
+    public void QuietWindowIsLatchedUntilUnitEndsEvenIfBondChangesLater()
+    {
+        var run = new Run("w(2)");
+        run.Start();
+        Assert.Equal(Checkpoint.None, run.Advance(1500));
+        Assert.Equal((Button.W, Stroke.Down), Assert.Single(run.Keys));
+        Assert.Equal(Checkpoint.None, run.Advance(490, 65));
+        Assert.Equal(Checkpoint.Quiet, run.Advance(10, 65));
+        Assert.Equal((Button.W, Stroke.Up), run.Keys.Last());
+        Assert.Equal(Phase.Main, run.Combat.Current);
+        run.Now += 1600;
+        Assert.Equal(Checkpoint.None, run.Advance(20, 65));
+        Assert.Equal(Phase.Normal, run.Combat.Current);
+        Assert.Equal((Button.W, Stroke.Down), run.Keys.Last());
+    }
+
+    [Theory]
+    [InlineData(60)]
+    [InlineData(86)]
+    [InlineData(105)]
+    public void EitherDirectionRestartsTimerBeforeThreshold(double next)
+    {
+        var run = new Run("a(2)");
+        run.Start();
+        Assert.Equal(Checkpoint.None, run.Advance(1400));
+        Assert.Equal(Checkpoint.None, run.Advance(600, next));
+        Assert.Equal(Phase.Main, run.Combat.Current);
+        Assert.Equal(Checkpoint.Quiet, run.Advance(2020, next));
+    }
+
+    [Fact]
+    public void ShortUnitsShareOneWindowButDoNotBorrowTimeFromOpeningOrCheck()
+    {
+        var run = new Run("a(0.2)");
+        Assert.Equal(Checkpoint.OpeningComplete, run.Advance(110));
+        for (int i = 0; i < 200; i++) { run.Now += 10; run.Read(); }
+        Assert.Equal(Checkpoint.None, run.Advance(20));
+        long start = run.Now;
+        Assert.Equal(Checkpoint.None, run.Advance(1490));
+        Assert.Equal(Checkpoint.None, run.Advance(10));
+        Assert.Equal((Button.A, Stroke.Down), run.Keys.Last());
+        // 7 个 200ms 单元，单元之间各经过 2 次 10ms 调度，第 7 个在 1520ms 结束。
+        Assert.Equal(Checkpoint.Quiet, run.Advance(20));
+        Assert.Equal(1520, run.Now - start);
+        Assert.Equal(7, run.Keys.Count(k => k == (Button.A, Stroke.Up)));
+    }
+
+    [Fact]
+    public void UnreadableFramesDoNotCountAsQuietOrZero()
+    {
+        var run = new Run("s(2)");
+        run.Start();
+        Assert.Equal(Checkpoint.None, run.Advance(1300));
+        Assert.Equal(Checkpoint.None, run.Advance(200, null));
+        Assert.Equal(Checkpoint.None, run.Advance(500));
+        Assert.Equal(Phase.Main, run.Combat.Current);
+        Assert.Equal(0, run.Read().Decreases);
+    }
+
+    [Theory]
+    [InlineData(30)]
+    [InlineData(80)]
+    public void ProbeSearchAndHighAttackDoNotUseNormalWindow(double bond)
+    {
+        var run = new Run("w(2)") { Skill = SkillCdState.Ready };
+        Assert.Equal(Checkpoint.OpeningComplete, run.Advance(110, bond));
+        Assert.Equal(Checkpoint.Miss, run.Advance(5000, bond));
+        Assert.Equal(Checkpoint.None, run.Advance(1500, bond));
+        Assert.Equal(Phase.Normal, run.Combat.Current);
+        Assert.Equal(Checkpoint.Quiet, run.Advance(600, bond));
+    }
+
+    [Fact]
+    public void SnapshotKeepsTheStartingValueAndBothCountsAcrossActions()
+    {
+        var run = new Run("a(0.2)");
+        run.Start();
+        run.Advance(190);
+        run.Advance(10, 76);
+        Assert.Equal(Phase.Main, run.Combat.Current);
+        Assert.True(run.Tracker.Confirming);
+        run.Advance(10, 76);
+        var down = run.Read(76);
+        Assert.Equal(1, down.Decreases);
+        Assert.Equal(80d, down.PreviousBond);
+        Assert.Equal(run.Now, down.LastChange);
+        run.Advance(10, 101);
+        var up = run.Read(101);
+        Assert.Equal(1, up.Increases);
+        Assert.Equal(1, up.Decreases);
+        Assert.Equal(76d, up.PreviousBond);
+        Assert.Equal(80d, down.PreviousBond);
+    }
+
+    private static readonly Scalar Pink = new(138, 140, 255);
+    private static readonly Scalar Shifted = new(109, 106, 231);
+    private static Mat Screen()
+    {
+        var image = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.All(0));
+        image.Set(1010, 814, new Vec3b(34, 215, 150));
+        return image;
+    }
+
+    private static void Bars(Mat image, int top, int bottom, Scalar color, int right = 1110)
+    {
+        Cv2.Rectangle(image, new Rect(right - top, 999, top, 4), color, -1);
+        Cv2.Rectangle(image, new Rect(right - bottom, 1016, bottom, 4), color, -1);
+    }
+
+    private static void Icon(Mat image, Scalar color)
+    {
+        Cv2.Circle(image, new Point(1092, 967), 16, new Scalar(71, 75, 236), 2);
+        Cv2.Rectangle(image, new Rect(1089, 957, 6, 20), color, -1);
+        Cv2.Rectangle(image, new Rect(1082, 964, 20, 6), color, -1);
+    }
+
+    [Fact]
+    public void UsesInnerEmblemColorOnlyOnFramesWithIcon()
+    {
+        using var image = Screen();
+        Bars(image, 110, 110, Shifted);
+        Icon(image, Shifted);
+        Assert.Equal(100d, ServantBondDetector.Read(image, false));
+        Cv2.Rectangle(image, new Rect(1070, 945, 44, 44), Scalar.All(0), -1);
+        Assert.Equal(0d, ServantBondDetector.Read(image, false));
+        Bars(image, 110, 110, Pink);
+        Assert.Equal(100d, ServantBondDetector.Read(image, false));
+    }
+
+    [Fact]
+    public void RingOrPinkPatchAloneCannotRecalibrate()
+    {
+        using var image = Screen();
+        Bars(image, 220, 220, Pink);
+        Cv2.Circle(image, new Point(1092, 967), 16, new Scalar(71, 75, 236), 2);
+        Assert.Equal(200d, ServantBondDetector.Read(image, false));
+        Cv2.Rectangle(image, new Rect(1070, 945, 44, 44), Scalar.All(0), -1);
+        Cv2.Circle(image, new Point(1092, 967), 8, Shifted, -1);
+        Assert.Equal(200d, ServantBondDetector.Read(image, false));
+    }
+
+    [Fact]
+    public void SymbolWithMissingBarsIsNotAnEmptyBond()
+    {
+        using var image = Screen();
+        Icon(image, Pink);
+        Assert.Null(ServantBondDetector.Read(image, false));
+    }
+
+    [Theory]
+    [InlineData(110, 70, 1110)]
+    [InlineData(110, 110, 1060)]
+    [InlineData(60, 120, 1110)]
+    public void AsymmetricOrDetachedBarsAreUnreadable(int top, int bottom, int right)
+    {
+        using var image = Screen();
+        Bars(image, top, bottom, Pink, right);
+        Assert.Null(ServantBondDetector.Read(image, false));
+    }
+
+    [Fact]
+    public void AFlameAcrossTheHealthBarCannotLookLikeTwoEdges()
+    {
+        using var image = Screen();
+        Cv2.Rectangle(image, new Rect(1000, 998, 110, 23), Pink, -1);
+        Assert.Null(ServantBondDetector.Read(image, false));
+    }
+
+    [Fact]
+    public void IgnoresSeparatedFlameAndUsesBothSubpixelEdgeLengths()
+    {
+        using var image = Screen();
+        Bars(image, 110, 111, Pink);
+        Cv2.Rectangle(image, new Rect(845, 998, 60, 23), Pink, -1);
+        image.Set(999, 1000, new Vec3b(0, 0, 0));
+        Assert.Equal((109.75 + 111) / 2 * 200 / 220, ServantBondDetector.Read(image, false)!.Value, 5);
+    }
+}

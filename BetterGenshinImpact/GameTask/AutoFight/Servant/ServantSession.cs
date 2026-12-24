@@ -17,18 +17,21 @@ internal sealed class ServantSession : IDisposable
     private readonly ServantCheckGate _checksDue;
     private readonly ServantCombat _combat;
     private readonly ServantMonitor _monitor;
+    private readonly long _fightDeadline;
     private readonly CancellationTokenSource _stop;
     private readonly object _input = new();
-    private readonly Dictionary<CombatCommand, int> _attacks = new();
+    private readonly HashSet<CombatCommand> _attacks = [];
     private readonly HashSet<CombatCommand> _checks = [];
     private Task? _worker;
     private volatile bool _returned;
     private Checkpoint _checkpoint;
     private bool Stopped => _stop.IsCancellationRequested || AutoFightTask.FightEndTotoly;
 
-    private ServantSession(ServantOptions options, Avatar avatar, CancellationToken token)
+    private ServantSession(ServantOptions options, Avatar avatar, CancellationToken token, int timeoutSeconds)
     {
         _checksDue = new(options.BeforeCheckMs);
+        // 外层只能在命令之间检查整场超时。HUD 持续不可读时也必须能退出当前命令。
+        _fightDeadline = Environment.TickCount64 + timeoutSeconds * 1000L;
         _combat = new ServantCombat(options, Send);
         _monitor = new ServantMonitor(avatar) { ReadCooldown = true };
         _stop = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -46,16 +49,17 @@ internal sealed class ServantSession : IDisposable
             var check = commands[i + 1];
             if (attack.Name != avatar.Name || attack.Method != Method.Attack || attack.Args is not { Count: 1 } ||
                 check.Name != avatar.Name || check.Method != Method.Check) continue;
-            double duration = CombatCommand.ParseSeconds(attack.Args[0]) * 1000;
-            if (!(duration is >= 1 and <= int.MaxValue)) continue;
-            session ??= new(config.CreateServantOptions(message => Logger.LogWarning("{Message}", message)), avatar, token);
-            session._attacks[attack] = (int)duration;
+            // 保留 attack(10),check 的匹配规则。秒数只用于校验语法，特化不会按秒数交接。
+            double seconds = CombatCommand.ParseSeconds(attack.Args[0]);
+            if (!double.IsFinite(seconds) || seconds <= 0) continue;
+            session ??= new(config.CreateServantOptions(message => Logger.LogWarning("{Message}", message)), avatar, token, param.Timeout);
+            session._attacks.Add(attack);
             session._checks.Add(check);
         }
         return session;
     }
 
-    public bool IsAttack(CombatCommand command) => _attacks.ContainsKey(command);
+    public bool IsAttack(CombatCommand command) => _attacks.Contains(command);
     public bool IsCheck(CombatCommand command) => _checks.Contains(command);
 
     public void InterruptForReturn()
@@ -70,11 +74,11 @@ internal sealed class ServantSession : IDisposable
 
     public void Attack(CombatCommand command, Avatar avatar)
     {
+        if (!IsAttack(command)) return;
         _checksDue.Request();
         if (Stopped || _returned || AutoFightTask.IsReturningToFightPoint) return;
         if (!avatar.TrySwitch(15, false) || Stopped) return;
         long start = Environment.TickCount64;
-        _monitor.Invalidate();
         _worker ??= Task.Run(() => _monitor.Run(_stop.Token));
         try
         {
@@ -86,15 +90,7 @@ internal sealed class ServantSession : IDisposable
                     InterruptForReturn();
                     return;
                 }
-                if (now - start >= _attacks[command])
-                {
-                    lock (_input)
-                    {
-                        _combat.Timeout(now);
-                        _checkpoint = Checkpoint.Timeout;
-                    }
-                    return;
-                }
+                if (now >= _fightDeadline) return;
                 if (RunnerContext.Instance.IsSuspend || IsSuspendedByNetwork)
                 {
                     lock (_input) _combat.Pause(now);
@@ -106,24 +102,18 @@ internal sealed class ServantSession : IDisposable
                 {
                     if (Stopped || _returned || AutoFightTask.IsReturningToFightPoint) return;
                     var frame = _monitor.Latest;
-                    if (frame == null || frame.Time <= start) _combat.Pause(now);
-                    else
+                    var previous = _combat.Current;
+                    _checkpoint = _combat.Tick(now, frame?.Time > start ? frame : null);
+                    _monitor.Fast = _combat.FastSampling;
+                    _monitor.ReadFacing = _combat.NeedsFacing;
+                    _monitor.ReadCooldown = _combat.NeedsCooldown;
+                    if (previous != _combat.Current)
                     {
-                        var previous = _combat.Current;
-                        _checkpoint = _combat.Tick(now, frame);
-                        _monitor.Fast = _combat.FastSampling;
-                        _monitor.ReadFacing = _combat.NeedsFacing;
-                        _monitor.ReadCooldown = _combat.NeedsCooldown;
-                        if (previous != _combat.Current)
-                        {
-                            if (_combat.Current == Phase.Recover) _monitor.Invalidate();
-                            if (_combat.Current is Phase.Normal or Phase.High or Phase.Probe or Phase.Collect or Phase.RetryCollect)
-                                _monitor.TrackFrom(frame);
-                            Logger.LogDebug("仆人 {From} → {To}，契量 {Bond:F1}%，武器窗口可用 {Available}",
-                                previous, _combat.Current, frame.Bond, _combat.WeaponAvailable(now));
-                        }
-                        if (_checkpoint != Checkpoint.None) return;
+                        if (_combat.Current == Phase.Recover) _monitor.Invalidate();
+                        Logger.LogDebug("仆人 {From} → {To}，契量 {Bond:F1}%，武器窗口可用 {Available}",
+                            previous, _combat.Current, frame?.Bond, _combat.WeaponAvailable(now));
                     }
+                    if (_checkpoint != Checkpoint.None) return;
                 }
                 _stop.Token.WaitHandle.WaitOne(5);
             }

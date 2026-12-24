@@ -22,17 +22,14 @@ internal sealed class ServantMonitor(Avatar avatar)
     private BurstReadyState _burst = BurstReadyState.Unknown;
     private double? _seconds;
     private int _reset;
-    private ServantFrame? _baseline;
     private volatile ServantFrame? _latest;
     public ServantFrame? Latest => _latest;
     public volatile bool Fast, ReadFacing, ReadCooldown;
 
     public void Invalidate() => Interlocked.Exchange(ref _reset, 1);
-    public void TrackFrom(ServantFrame frame) => Interlocked.Exchange(ref _baseline, frame);
 
     private void Reset()
     {
-        Interlocked.Exchange(ref _baseline, null);
         _observation.Reset();
         _latest = null;
         _skillAt = _burstAt = -250;
@@ -49,8 +46,6 @@ internal sealed class ServantMonitor(Avatar avatar)
             try
             {
                 if (Interlocked.Exchange(ref _reset, 0) != 0 || AutoFightTask.IsReturningToFightPoint) Reset();
-                if (Interlocked.Exchange(ref _baseline, null) is { } baseline && baseline == _latest)
-                    _observation.TrackFrom(baseline.Bond);
                 if (!AutoFightTask.IsReturningToFightPoint) Sample(start, map);
             }
             catch (Exception ex)
