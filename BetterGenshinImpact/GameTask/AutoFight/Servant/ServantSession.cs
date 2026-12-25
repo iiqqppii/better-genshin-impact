@@ -35,7 +35,7 @@ internal sealed class ServantSession : IDisposable
         // 外层只能在命令之间检查整场超时。HUD 持续不可读时也必须能退出当前命令。
         _fightDeadline = Environment.TickCount64 + timeoutSeconds * 1000L;
         _combat = new ServantCombat(options, Send);
-        _monitor = new ServantMonitor(avatar) { ReadCooldown = true };
+        _monitor = new ServantMonitor(avatar, options.CheckActiveAvatar) { ReadCooldown = true };
         _stop = CancellationTokenSource.CreateLinkedTokenSource(token);
     }
 

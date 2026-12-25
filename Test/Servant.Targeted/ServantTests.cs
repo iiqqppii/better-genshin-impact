@@ -15,7 +15,7 @@ public class ServantTests
         var global = JsonSerializer.Deserialize<AutoFightConfig>("""{"ArlecchinoAutoEnabled":true,"SkillCdForQ":15}""")!;
         var group = new AutoFightConfig
         {
-            ServantEnabled = true, ServantCollectOpening = true, ServantBeforeCheck = 0,
+            ServantEnabled = true, ServantCheckActiveAvatar = false, ServantCollectOpening = true, ServantBeforeCheck = 0,
             ServantNormal = "attack(0.2)", ServantSearch = "???", ServantCooldownForBurst = 8
         };
         var warnings = new List<string>();
@@ -24,6 +24,8 @@ public class ServantTests
         Assert.True(global.ArlecchinoAutoEnabled);
         Assert.Equal(15, global.SkillCdForQ);
         Assert.False(global.ServantEnabled);
+        Assert.True(original.CheckActiveAvatar);
+        Assert.False(first.CheckActiveAvatar);
         Assert.False(group.ArlecchinoAutoEnabled);
         Assert.False(original.CollectOpening);
         Assert.Equal(60, original.CollectBelow);
@@ -38,6 +40,7 @@ public class ServantTests
         Assert.Equal(200, first.Normal.Sum(step => step.Duration));
         var restored = JsonSerializer.Deserialize<AutoFightConfig>(JsonSerializer.Serialize(group))!;
         Assert.True(restored.ServantEnabled);
+        Assert.False(restored.ServantCheckActiveAvatar);
         Assert.Equal(300, restored.CreateServantOptions(warnings.Add).Normal.Sum(step => step.Duration));
     }
 
@@ -164,6 +167,38 @@ public class ServantTests
         Assert.Single(f.Sent.Where(k => k.Item1 == Button.Skill));
         Assert.False(f.Combat.Pending);
         Assert.Null(f.Combat.SkillConfirmedAt);
+    }
+
+    [Fact]
+    public void CachedSkillCooldownCannotConfirmANewPress()
+    {
+        var f = new Fight();
+        f.OpenWithSkill();
+        long pressed = f.Time;
+        f.Frame = f.Frame with { Skill = SkillCdState.Cooldown, SkillsAt = pressed - 10 };
+        f.Tick(100);
+        Assert.False(f.Combat.Pending);
+        Assert.Null(f.Combat.SkillConfirmedAt);
+        f.Frame = f.Frame with { SkillsAt = pressed + 490 };
+        f.Tick(410);
+        Assert.True(f.Combat.Pending);
+        Assert.Equal(pressed + 490, f.Combat.SkillConfirmedAt);
+    }
+
+    [Fact]
+    public void CachedBurstCooldownCannotConfirmANewPress()
+    {
+        var f = new Fight();
+        f.Frame = f.Frame with { Red = true, Burst = BurstReadyState.Ready };
+        f.Tick();
+        f.Tick(100);
+        long pressed = f.Time;
+        f.Frame = f.Frame with { Red = false, Burst = BurstReadyState.Cooldown, SkillsAt = pressed - 10 };
+        f.Tick(100);
+        Assert.Equal(Phase.ConfirmBurst, f.Combat.Current);
+        f.Frame = f.Frame with { SkillsAt = pressed + 490 };
+        f.Tick(400);
+        Assert.Equal(Phase.Recover, f.Combat.Current);
     }
 
     [Fact]

@@ -8,7 +8,7 @@ internal readonly record struct Facing(double Arrow, double Camera);
 internal sealed record ServantFrame(long Time, double? Bond, int Increases, int Decreases,
     bool Red, SkillCdState Skill, BurstReadyState Burst, double? Seconds = null,
     Facing? Facing = null, bool HudHidden = false, double? PreviousBond = null,
-    long? LastChange = null, long? QuietThrough = null)
+    long? LastChange = null, long? QuietThrough = null, long? SkillsAt = null)
 {
     public bool Fresh(long now) => now - Time < 250;
 
@@ -50,7 +50,7 @@ internal sealed class ServantObservation
     }
 
     public ServantFrame Observe(long now, double? bond, bool red, SkillCdState skill, BurstReadyState burst,
-        double? seconds = null, Facing? facing = null)
+        double? seconds = null, Facing? facing = null, long? skillsAt = null)
     {
         if (now - _lastValid >= 250) Reset();
         _redSince = red ? _redSince ?? now : null;
@@ -82,6 +82,6 @@ internal sealed class ServantObservation
         }
 
         return new(now, _stable, _increases, _decreases, now - _redSince >= 100, skill, burst, seconds, facing,
-            PreviousBond: _previous, LastChange: _lastChange, QuietThrough: _quietThrough);
+            PreviousBond: _previous, LastChange: _lastChange, QuietThrough: _quietThrough, SkillsAt: skillsAt);
     }
 }

@@ -1,7 +1,6 @@
 using System;
 using System.Linq;
 using System.Threading;
-using System.Threading.Tasks;
 using BetterGenshinImpact.GameTask.AutoFight.Model;
 using BetterGenshinImpact.GameTask.Common.BgiVision;
 using BetterGenshinImpact.GameTask.Common.Element.Assets;
@@ -14,18 +13,27 @@ using static BetterGenshinImpact.GameTask.Common.TaskControl;
 
 namespace BetterGenshinImpact.GameTask.AutoFight.Servant;
 
-internal sealed class ServantMonitor(Avatar avatar)
+internal sealed class ServantMonitor
 {
     private readonly ServantObservation _observation = new();
-    private readonly AvatarActiveCheckContext _context = new();
-    private long _skillAt = -250, _burstAt = -250;
-    private SkillCdState _skill = SkillCdState.Unknown;
-    private BurstReadyState _burst = BurstReadyState.Unknown;
-    private double? _seconds;
+    private readonly ServantStatusSampler<ImageRegion> _status;
     private int _reset;
     private volatile ServantFrame? _latest;
     public ServantFrame? Latest => _latest;
     public volatile bool Fast, ReadFacing, ReadCooldown;
+
+    public ServantMonitor(Avatar avatar, bool checkActiveAvatar)
+    {
+        var context = new AvatarActiveCheckContext();
+        bool IsActive(ImageRegion region)
+        {
+            var rects = avatar.CombatScenes.GetAvatars().Select(a => a.IndexRect).ToArray();
+            return PartyAvatarSideIndexHelper.GetAvatarIndexIsActiveWithContext(region, rects, context) == avatar.Index;
+        }
+
+        _status = new(checkActiveAvatar ? IsActive : null, region => avatar.IsESkillReadyByClassify(region).State,
+            Avatar.IsBurstReadyByClassify, avatar.ReadSkillCdSecondsByOcr);
+    }
 
     public void Invalidate() => Interlocked.Exchange(ref _reset, 1);
 
@@ -33,8 +41,7 @@ internal sealed class ServantMonitor(Avatar avatar)
     {
         _observation.Reset();
         _latest = null;
-        _skillAt = _burstAt = -250;
-        _seconds = null;
+        _status.Reset();
     }
 
     public void Run(CancellationToken token)
@@ -64,6 +71,7 @@ internal sealed class ServantMonitor(Avatar avatar)
 
     private void Sample(long now, MiniMapPreprocessor map)
     {
+        if (_status.WaitingForAvatar(now)) return;
         // 直接读取最新帧，采样线程不执行截图恢复、切人或任何模拟操作。
         var captured = TaskContext.Instance().Runtime?.Capture.Capture();
         if (captured == null) return;
@@ -84,36 +92,14 @@ internal sealed class ServantMonitor(Avatar avatar)
                 _latest = new(now, null, 0, 0, false, SkillCdState.Unknown, BurstReadyState.Unknown, HudHidden: true);
                 return;
             }
-            var rects = avatar.CombatScenes.GetAvatars().Select(a => a.IndexRect).ToArray();
-            if (PartyAvatarSideIndexHelper.GetAvatarIndexIsActiveWithContext(region, rects, _context) != avatar.Index)
-            {
-                Reset();
-                return;
-            }
-
             bool red = CombatHealthDetector.IsRedBlood(region);
             var bond = ServantBondDetector.Read(region.SrcMat, red);
-            // 先清除旧结果并记录尝试时间。分类异常时下一帧仍能提供普攻所需的出战画面，
-            // 不会在每次采样时都卡在同一项分类，也不会沿用上次的就绪状态。
-            if (now - _burstAt >= 120)
+            _status.Sample(now, region, bond, ReadCooldown, Fast);
+            if (!_status.Active)
             {
-                _burstAt = now;
-                _burst = BurstReadyState.Unknown;
-                _burst = Avatar.IsBurstReadyByClassify(region);
-            }
-            if (now - _skillAt >= 90)
-            {
-                _skillAt = now;
-                _seconds = null;
-                _skill = SkillCdState.Unknown;
-                _skill = avatar.IsESkillReadyByClassify(region).State;
-                // 仅契空 Q 和冷却重置确认需要秒数。OCR 失败绝不推断剩余 CD。
-                if (_skill == SkillCdState.Cooldown && ReadCooldown &&
-                    (bond is <= 30 && _burst == BurstReadyState.Ready || Fast))
-                {
-                    double cd = avatar.ReadSkillCdSecondsByOcr(region);
-                    if (cd is > 0 and <= 30) _seconds = cd;
-                }
+                _observation.Reset();
+                _latest = null;
+                return;
             }
 
             Facing? facing = null;
@@ -125,7 +111,8 @@ internal sealed class ServantMonitor(Avatar avatar)
                 if (arrow != -1 && confidence >= 0.2 && float.IsFinite(camera))
                     facing = new(arrow, camera);
             }
-            _latest = _observation.Observe(now, bond, red, _skill, _burst, _seconds, facing);
+            _latest = _observation.Observe(now, bond, red, _status.Skill, _status.Burst,
+                _status.Seconds, facing, _status.SampledAt);
         }
     }
 }

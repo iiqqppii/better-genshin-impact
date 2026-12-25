@@ -97,11 +97,13 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     {
         if (_confirmSkill is not { } pressed) return;
         if (f.Time - pressed > 900) { _confirmSkill = null; return; }
-        if (f.Time - pressed < 60 || f.Skill != SkillCdState.Cooldown ||
+        // 契量帧比技能分类更新得快，不能用按键前缓存的冷却结果确认本次施放。
+        long sampledAt = f.SkillsAt ?? f.Time;
+        if (sampledAt - pressed < 60 || f.Skill != SkillCdState.Cooldown ||
             (!_wasReady && !(f.Seconds > _previousCd + 1))) return;
 
         _confirmSkill = null;
-        SkillConfirmedAt = f.Time;
+        SkillConfirmedAt = sampledAt;
         Pending = true;
         if (Current == Phase.Normal && f.Bond < options.CollectBelow)
         {
@@ -140,7 +142,8 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         {
             // 单帧派蒙漏检不能算 Q 成功。持续进入动画或明确转为冷却才清掉旧契。
             _hiddenSince = f.HudHidden ? _hiddenSince ?? f.Time : null;
-            if (f.Time - _lastBurst >= 100 && (f.Burst == BurstReadyState.Cooldown || f.Time - _hiddenSince >= 150))
+            bool cooldown = f.Burst == BurstReadyState.Cooldown && (f.SkillsAt ?? f.Time) - _lastBurst >= 100;
+            if (cooldown || f.Time - _hiddenSince >= 150)
             {
                 Pending = false;
                 _confirmSkill = null;
@@ -177,7 +180,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
             }
             return Checkpoint.None;
         }
-        // 采样线程已确认主界面和出战角色。开场普攻本身不依赖契量，
+        // 采样线程已确认主界面并按配置检查出战角色。开场普攻本身不依赖契量，
         // 留有上一场的契、暂时读不准时也可以开打，变化仍须由有效读数确认。
         if (!_started)
         {

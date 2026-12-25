@@ -32,6 +32,15 @@
         </DockPanel>
         <StackPanel IsEnabled="{Binding ServantEnabled}">
             <DockPanel Margin="0,8,0,0">
+                <ui:ToggleSwitch DockPanel.Dock="Right" VerticalAlignment="Center"
+                                 IsChecked="{Binding ServantCheckActiveAvatar, Mode=TwoWay}" />
+                <StackPanel>
+                    <ui:TextBlock Text="{i18n:T 识别出战角色}" />
+                    <ui:TextBlock TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                  Text="{i18n:T '每 500 毫秒检查一次仆人是否在场。关闭后，手动切换角色不会暂停特化动作。'}" />
+                </StackPanel>
+            </DockPanel>
+            <DockPanel Margin="0,8,0,0">
                 <ui:NumberBox Style="{StaticResource ValueBox}" Minimum="1" Maximum="200" SmallChange="1"
                               Value="{Binding ServantCollectBelow, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                 <ui:TextBlock VerticalAlignment="Center" TextWrapping="Wrap"

@@ -10,6 +10,7 @@ internal static class ServantBondDetector
     private const int Width = Right - Left;
     private static readonly Scalar LowerRgb = new(252, 120, 120);
     private static readonly Scalar UpperRgb = new(255, 160, 160);
+    private static readonly int[] RingOffsets = BuildRingOffsets();
 
     public static double? Read(Mat image, bool red)
     {
@@ -17,38 +18,40 @@ internal static class ServantBondDetector
         using var rgb = new Mat();
         using var mask = new Mat();
         Cv2.CvtColor(crop, rgb, ColorConversionCodes.BGR2RGB);
+        // 只在 OpenCV 新建的连续输出上取 Span，原始截图可能有行间填充或是 BGRA。
+        var pixels = rgb.AsSpan<Vec3b>();
         var color = IconColor(image);
         if (color is { } c)
         {
             // 图标内部和细线的混色程度不同。放宽亮度容差，保留红色相对绿、蓝的优势。
             Cv2.InRange(rgb, new Scalar(Math.Max(195, c.Item0 - 38), c.Item1 - 36, c.Item2 - 46),
                 new Scalar(c.Item0 + 38, c.Item1 + 36, c.Item2 + 46), mask);
-            for (int y = 0; y < mask.Rows; y++)
-            for (int x = 0; x < Width; x++)
+            var matches = mask.AsSpan<byte>();
+            for (int i = 0; i < matches.Length; i++)
             {
-                if (mask.At<byte>(y, x) == 0) continue;
-                var p = rgb.At<Vec3b>(y, x);
+                if (matches[i] == 0) continue;
+                var p = pixels[i];
                 if (p.Item0 - p.Item1 < 55 || p.Item0 - p.Item2 < 40)
-                    mask.Set(y, x, (byte)0);
+                    matches[i] = 0;
             }
-            var calibrated = Measure(mask, rgb);
+            var calibrated = Measure(matches, pixels);
             // 已看到色带但双条不一致时，不能再用窄色域截出一对更短的契条。
             if (calibrated != 0) return calibrated;
         }
         // 图标与契条可能受不同特效影响。固定色也必须通过双条校验。
         Cv2.InRange(rgb, LowerRgb, UpperRgb, mask);
-        double? measured = Measure(mask);
+        double? measured = Measure(mask.AsSpan<byte>());
         if (measured != 0) return measured;
 
         // 图标仍在、出现单边色带或血条不可见时，不能把识别失败当成空契放 Q。
         if (color != null) return null;
-        var pixel = rgb.At<Vec3b>(12, 814 - Left);
+        var pixel = pixels[12 * Width + 814 - Left];
         bool health = red || pixel.Item1 >= 155 && pixel.Item2 < 125 &&
             (pixel.Item1 > pixel.Item0 || pixel.Item0 >= 200);
         return health ? 0 : null;
     }
 
-    private static double? Measure(Mat mask, Mat? calibrated = null)
+    private static double? Measure(ReadOnlySpan<byte> mask, ReadOnlySpan<Vec3b> calibrated = default)
     {
         Span<int> upper = stackalloc int[Width];
         Span<int> lower = stackalloc int[Width];
@@ -72,12 +75,12 @@ internal static class ServantBondDetector
         for (int x = Math.Max(a.Start, b.Start); x < Math.Min(a.End, b.End); x++)
         {
             if (Height(mask, x, 8, 15) >= 3) filled++;
-            if (mask.At<byte>(0, x) != 0 && mask.At<byte>(22, x) != 0) overflow++;
+            if (mask[x] != 0 && mask[22 * Width + x] != 0) overflow++;
         }
         if (filled > Math.Max(2, a.Length * 0.1) || overflow > a.Length * 0.25) return null;
 
         double upperWidth = a.Length, lowerWidth = b.Length;
-        if (calibrated != null)
+        if (!calibrated.IsEmpty)
         {
             // 在相同的窗口分别测量上下边缘，任意一条被特效拉长都不视为增契。
             int edge = (a.End + b.End) / 2 - (int)Math.Round((a.Length + b.Length) / 2);
@@ -89,17 +92,17 @@ internal static class ServantBondDetector
     }
 
     // 两条线的起点已相互印证。只在边缘附近按红绿差估算覆盖率，减少混色引起的跳变。
-    private static double? RefineWidth(Mat rgb, int edge, int end, int firstRow, int endRow)
+    private static double? RefineWidth(ReadOnlySpan<Vec3b> rgb, int edge, int end, int firstRow, int endRow)
     {
         const int radius = 4, sample = 3;
         if (edge < radius + sample || edge + radius + sample > end) return null;
 
-        double Redness(int x)
+        double Redness(ReadOnlySpan<Vec3b> pixels, int x)
         {
             int sum = 0;
             for (int y = firstRow; y < endRow; y++)
             {
-                var p = rgb.At<Vec3b>(y, x);
+                var p = pixels[y * Width + x];
                 sum += p.Item0 - p.Item1;
             }
             return (double)sum / (endRow - firstRow);
@@ -108,21 +111,21 @@ internal static class ServantBondDetector
         double outside = 0, inside = 0;
         for (int i = 0; i < sample; i++)
         {
-            outside += Redness(edge - radius - 1 - i) / sample;
-            inside += Redness(edge + radius + i) / sample;
+            outside += Redness(rgb, edge - radius - 1 - i) / sample;
+            inside += Redness(rgb, edge + radius + i) / sample;
         }
         if (inside - outside < 25) return null;
         double result = end - edge - radius;
         for (int x = edge - radius; x < edge + radius; x++)
-            result += Math.Clamp((Redness(x) - outside) / (inside - outside), 0, 1);
+            result += Math.Clamp((Redness(rgb, x) - outside) / (inside - outside), 0, 1);
         return result;
     }
 
-    private static int Height(Mat mask, int x, int first, int end)
+    private static int Height(ReadOnlySpan<byte> mask, int x, int first, int end)
     {
         int count = 0;
         for (int y = first; y < end; y++)
-            if (mask.At<byte>(y, x) != 0) count++;
+            if (mask[y * Width + x] != 0) count++;
         return count;
     }
 
@@ -163,20 +166,36 @@ internal static class ServantBondDetector
         return null;
     }
 
+    // 固定的 16 个方向、每方向 5 个采样点，不必逐帧重算三角函数和取整。
+    private static int[] BuildRingOffsets()
+    {
+        var offsets = new int[16 * 5];
+        for (int i = 0; i < 16; i++)
+        {
+            double angle = i * Math.PI / 8;
+            for (int radius = 14; radius <= 18; radius++)
+            {
+                int y = 19 + (int)Math.Round(Math.Sin(angle) * radius);
+                int x = 19 + (int)Math.Round(Math.Cos(angle) * radius);
+                offsets[i * 5 + radius - 14] = y * 39 + x;
+            }
+        }
+        return offsets;
+    }
+
     // 右上角禁疗图标。外圈只验证图标是否存在，采色严格限制在半径 11px 的内部。
     private static Vec3b? IconColor(Mat image)
     {
         using var crop = new Mat(image, new Rect(1092 - 19, 967 - 19, 39, 39));
         using var icon = new Mat();
         Cv2.CvtColor(crop, icon, ColorConversionCodes.BGR2RGB);
+        var pixels = icon.AsSpan<Vec3b>();
         int arcs = 0;
-        for (int i = 0; i < 16; i++)
+        for (int i = 0; i < RingOffsets.Length; i += 5)
         {
-            double angle = i * Math.PI / 8;
-            for (int radius = 14; radius <= 18; radius++)
+            for (int j = 0; j < 5; j++)
             {
-                var p = icon.At<Vec3b>(19 + (int)Math.Round(Math.Sin(angle) * radius),
-                    19 + (int)Math.Round(Math.Cos(angle) * radius));
+                var p = pixels[RingOffsets[i + j]];
                 if (p.Item0 < 105 || p.Item0 - p.Item1 < 35) continue;
                 arcs++;
                 break;
@@ -192,7 +211,7 @@ internal static class ServantBondDetector
         for (int x = -11; x <= 11; x++)
         {
             if (x * x + y * y > 121) continue;
-            var p = icon.At<Vec3b>(19 + y, 19 + x);
+            var p = pixels[(19 + y) * 39 + 19 + x];
             if (p.Item0 < 195 || p.Item1 is < 80 or > 185 || p.Item2 is < 80 or > 185 ||
                 Math.Abs(p.Item1 - p.Item2) > 28 || p.Item0 - Math.Max(p.Item1, p.Item2) < 55) continue;
             if (Math.Abs(y) <= 3 && x <= -6) left++;

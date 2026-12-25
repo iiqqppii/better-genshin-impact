@@ -186,6 +186,21 @@ public class ServantTrackingTests
     }
 
     [Fact]
+    public void FourChannelCaptureWithRowPaddingKeepsTheSameBond()
+    {
+        using var screen = Screen();
+        Icon(screen, Shifted);
+        Bars(screen, 111, 110, Shifted);
+        using var padded = new Mat(1080, 1936, MatType.CV_8UC4, Scalar.All(0));
+        using var capture = new Mat(padded, new Rect(8, 0, 1920, 1080));
+        Cv2.CvtColor(screen, capture, ColorConversionCodes.BGR2BGRA);
+        Assert.False(capture.IsContinuous());
+        var expected = ServantBondDetector.Read(screen, false);
+        Assert.True(expected > 0);
+        Assert.Equal(expected, ServantBondDetector.Read(capture, false));
+    }
+
+    [Fact]
     public void DifferentEmblemTintStillRequiresTwoMatchingBars()
     {
         using var image = Screen();
