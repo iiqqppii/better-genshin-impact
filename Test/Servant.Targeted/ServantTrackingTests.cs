@@ -197,6 +197,59 @@ public class ServantTrackingTests
     }
 
     [Fact]
+    public void DimRingAndUnevenLineThicknessStillGiveTheFullWidth()
+    {
+        using var image = Screen();
+        // 录屏中的图标比细线偏紫，外圈偏暗，上下线的有效厚度有差别。
+        Icon(image, new Scalar(143, 127, 233));
+        Cv2.Circle(image, new Point(1092, 967), 16, new Scalar(128, 91, 145), 2);
+        Cv2.Rectangle(image, new Rect(1000, 1000, 110, 2), new Scalar(129, 118, 246), -1);
+        Cv2.Rectangle(image, new Rect(1000, 1016, 110, 3), new Scalar(138, 113, 238), -1);
+        Cv2.Rectangle(image, new Rect(1030, 1000, 2, 2), Scalar.All(0), -1);
+        Cv2.Rectangle(image, new Rect(1060, 1018, 30, 1), Scalar.All(0), -1);
+        Assert.Equal(100d, ServantBondDetector.Read(image, false));
+    }
+
+    [Fact]
+    public void OneObscuredLineCannotReportALossEvenWhenBothTailsMatchTheFixedColor()
+    {
+        using var image = Screen();
+        Icon(image, Pink);
+        Bars(image, 110, 110, Pink);
+        var tracker = new ServantObservation();
+        ServantFrame Observe(long now) => tracker.Observe(now, ServantBondDetector.Read(image, false),
+            false, SkillCdState.Ready, BurstReadyState.Ready);
+        Assert.Equal(100d, Observe(0).Bond);
+
+        // 上线左段变暗，下线左段被遮挡。截取固定颜色时两条看起来都只剩 70 像素。
+        Cv2.Rectangle(image, new Rect(1000, 999, 40, 4), Shifted, -1);
+        Cv2.Rectangle(image, new Rect(1000, 1016, 40, 4), Scalar.All(0), -1);
+        Assert.Null(ServantBondDetector.Read(image, false));
+        Observe(33);
+        Assert.Equal(0, Observe(66).Decreases);
+
+        Cv2.Rectangle(image, new Rect(1000, 999, 40, 4), Scalar.All(0), -1);
+        Observe(99);
+        Assert.Equal(1, Observe(132).Decreases);
+    }
+
+    [Fact]
+    public void BlendedEdgeDoesNotJumpWhenItCrossesTheColorThreshold()
+    {
+        using var image = Screen();
+        Icon(image, Pink);
+        Bars(image, 110, 110, Pink);
+        double ReadEdge(int red)
+        {
+            var color = new Scalar(138, 140, red);
+            Cv2.Rectangle(image, new Rect(998, 999, 2, 4), color, -1);
+            Cv2.Rectangle(image, new Rect(998, 1016, 2, 4), color, -1);
+            return ServantBondDetector.Read(image, false)!.Value;
+        }
+        Assert.InRange(Math.Abs(ReadEdge(216) - ReadEdge(217)), 0, 0.1);
+    }
+
+    [Fact]
     public void RingOrPinkPatchAloneCannotRecalibrate()
     {
         using var image = Screen();
@@ -217,6 +270,7 @@ public class ServantTrackingTests
     }
 
     [Theory]
+    [InlineData(110, 107, 1110)]
     [InlineData(110, 70, 1110)]
     [InlineData(110, 110, 1060)]
     [InlineData(60, 120, 1110)]
@@ -232,6 +286,16 @@ public class ServantTrackingTests
     {
         using var image = Screen();
         Cv2.Rectangle(image, new Rect(1000, 998, 110, 23), Pink, -1);
+        Assert.Null(ServantBondDetector.Read(image, false));
+    }
+
+    [Fact]
+    public void BroadGlowBeyondBothEdgesIsNotABond()
+    {
+        using var image = Screen();
+        Icon(image, Pink);
+        Cv2.Rectangle(image, new Rect(1000, 998, 110, 6), Pink, -1);
+        Cv2.Rectangle(image, new Rect(1000, 1015, 110, 6), Pink, -1);
         Assert.Null(ServantBondDetector.Read(image, false));
     }
 

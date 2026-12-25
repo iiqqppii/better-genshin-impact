@@ -20,11 +20,20 @@ internal static class ServantBondDetector
         var color = IconColor(image);
         if (color is { } c)
         {
-            // 仅用于本帧。图标消失后不沿用上次采色。
-            Cv2.InRange(rgb, new Scalar(c.Item0 - 14, c.Item1 - 16, c.Item2 - 16),
-                new Scalar(c.Item0 + 14, c.Item1 + 16, c.Item2 + 16), mask);
-            var calibrated = Measure(mask);
-            if (calibrated > 0) return calibrated;
+            // 图标内部和细线的混色程度不同。放宽亮度容差，保留红色相对绿、蓝的优势。
+            Cv2.InRange(rgb, new Scalar(Math.Max(195, c.Item0 - 38), c.Item1 - 36, c.Item2 - 46),
+                new Scalar(c.Item0 + 38, c.Item1 + 36, c.Item2 + 46), mask);
+            for (int y = 0; y < mask.Rows; y++)
+            for (int x = 0; x < Width; x++)
+            {
+                if (mask.At<byte>(y, x) == 0) continue;
+                var p = rgb.At<Vec3b>(y, x);
+                if (p.Item0 - p.Item1 < 55 || p.Item0 - p.Item2 < 40)
+                    mask.Set(y, x, (byte)0);
+            }
+            var calibrated = Measure(mask, rgb);
+            // 已看到色带但双条不一致时，不能再用窄色域截出一对更短的契条。
+            if (calibrated != 0) return calibrated;
         }
         // 图标与契条可能受不同特效影响。固定色也必须通过双条校验。
         Cv2.InRange(rgb, LowerRgb, UpperRgb, mask);
@@ -39,7 +48,7 @@ internal static class ServantBondDetector
         return health ? 0 : null;
     }
 
-    private static double? Measure(Mat mask)
+    private static double? Measure(Mat mask, Mat? calibrated = null)
     {
         Span<int> upper = stackalloc int[Width];
         Span<int> lower = stackalloc int[Width];
@@ -53,17 +62,60 @@ internal static class ServantBondDetector
         var bottom = Band(lower);
         if (top == null && bottom == null) return 0;
 
+        const int tolerance = 2; // 缩放和边缘混色允许两像素误差
         if (top is not { } a || bottom is not { } b || a.End < Width - 4 || b.End < Width - 4 ||
-            Math.Abs(a.Start - b.Start) > 3 || Math.Abs(a.End - b.End) > 3 ||
-            Math.Abs(a.Length - b.Length) > 3) return null;
+            Math.Abs(a.Start - b.Start) > tolerance || Math.Abs(a.End - b.End) > tolerance ||
+            Math.Abs(a.Length - b.Length) > tolerance) return null;
 
-        // 两条之间应是血量或数字。贯穿中间的同色火焰块不构成契条。
-        int filled = 0;
+        // 贯穿中间或同时向上下外侧溢出的火焰块不构成契条。
+        int filled = 0, overflow = 0;
         for (int x = Math.Max(a.Start, b.Start); x < Math.Min(a.End, b.End); x++)
+        {
             if (Height(mask, x, 8, 15) >= 3) filled++;
-        if (filled > Math.Max(2, a.Length * 0.1)) return null;
+            if (mask.At<byte>(0, x) != 0 && mask.At<byte>(22, x) != 0) overflow++;
+        }
+        if (filled > Math.Max(2, a.Length * 0.1) || overflow > a.Length * 0.25) return null;
 
-        return Math.Min(200, (a.Length + b.Length) / 2 * 200 / 220);
+        double upperWidth = a.Length, lowerWidth = b.Length;
+        if (calibrated != null)
+        {
+            // 在相同的窗口分别测量上下边缘，任意一条被特效拉长都不视为增契。
+            int edge = (a.End + b.End) / 2 - (int)Math.Round((a.Length + b.Length) / 2);
+            upperWidth = RefineWidth(calibrated, edge, a.End, 2, 4) ?? upperWidth;
+            lowerWidth = RefineWidth(calibrated, edge, b.End, 18, 21) ?? lowerWidth;
+            if (Math.Abs(upperWidth - lowerWidth) > tolerance) return null;
+        }
+        return Math.Min(200, (upperWidth + lowerWidth) / 2 * 200 / 220);
+    }
+
+    // 两条线的起点已相互印证。只在边缘附近按红绿差估算覆盖率，减少混色引起的跳变。
+    private static double? RefineWidth(Mat rgb, int edge, int end, int firstRow, int endRow)
+    {
+        const int radius = 4, sample = 3;
+        if (edge < radius + sample || edge + radius + sample > end) return null;
+
+        double Redness(int x)
+        {
+            int sum = 0;
+            for (int y = firstRow; y < endRow; y++)
+            {
+                var p = rgb.At<Vec3b>(y, x);
+                sum += p.Item0 - p.Item1;
+            }
+            return (double)sum / (endRow - firstRow);
+        }
+
+        double outside = 0, inside = 0;
+        for (int i = 0; i < sample; i++)
+        {
+            outside += Redness(edge - radius - 1 - i) / sample;
+            inside += Redness(edge + radius + i) / sample;
+        }
+        if (inside - outside < 25) return null;
+        double result = end - edge - radius;
+        for (int x = edge - radius; x < edge + radius; x++)
+            result += Math.Clamp((Redness(x) - outside) / (inside - outside), 0, 1);
+        return result;
     }
 
     private static int Height(Mat mask, int x, int first, int end)
@@ -83,18 +135,28 @@ internal static class ServantBondDetector
         {
             if (heights[end - 1] < 2) { end--; continue; }
             counts.Clear();
-            int start = end, height = 0;
-            while (start > 0 && heights[start - 1] >= 2)
+            int start = end, height = 0, covered = 0;
+            for (int x = end - 1; x >= 0; x--)
             {
-                int h = heights[--start];
+                int h = heights[x];
+                // 允许条内有一两个缺色的像素，不能把缺口当成左端点。
+                if (h < 2)
+                {
+                    if (start - x > 2) break;
+                    continue;
+                }
+                start = x;
+                covered++;
                 if (++counts[h] > counts[height]) height = h;
             }
-            if (end - start >= 6)
+            if (covered >= 6 && covered >= (end - start) * 0.85)
             {
                 // 用最常见的厚度计算面积，避免单个亮点把整条的分母从 4 抬到 5。
                 int area = 0;
                 for (int h = 2; h < counts.Length; h++) area += counts[h] * Math.Min(h, height);
-                return (start, end, (double)area / height);
+                // 主体厚度变化不代表整条变短，面积只用于不足一像素的修正。
+                double loss = Math.Min(1, covered - (double)area / height);
+                return (start, end, end - start - loss);
             }
             end = start;
         }
@@ -115,7 +177,7 @@ internal static class ServantBondDetector
             {
                 var p = icon.At<Vec3b>(19 + (int)Math.Round(Math.Sin(angle) * radius),
                     19 + (int)Math.Round(Math.Cos(angle) * radius));
-                if (p.Item0 < 140 || p.Item0 - Math.Max(p.Item1, p.Item2) < 65) continue;
+                if (p.Item0 < 105 || p.Item0 - p.Item1 < 35) continue;
                 arcs++;
                 break;
             }
@@ -125,7 +187,7 @@ internal static class ServantBondDetector
         Span<byte> r = stackalloc byte[23 * 23];
         Span<byte> g = stackalloc byte[23 * 23];
         Span<byte> b = stackalloc byte[23 * 23];
-        int count = 0;
+        int count = 0, left = 0, right = 0, top = 0, bottom = 0;
         for (int y = -11; y <= 11; y++)
         for (int x = -11; x <= 11; x++)
         {
@@ -133,11 +195,16 @@ internal static class ServantBondDetector
             var p = icon.At<Vec3b>(19 + y, 19 + x);
             if (p.Item0 < 195 || p.Item1 is < 80 or > 185 || p.Item2 is < 80 or > 185 ||
                 Math.Abs(p.Item1 - p.Item2) > 28 || p.Item0 - Math.Max(p.Item1, p.Item2) < 55) continue;
+            if (Math.Abs(y) <= 3 && x <= -6) left++;
+            if (Math.Abs(y) <= 3 && x >= 6) right++;
+            if (Math.Abs(x) <= 3 && y <= -6) top++;
+            if (Math.Abs(x) <= 3 && y >= 6) bottom++;
             r[count] = p.Item0;
             g[count] = p.Item1;
             b[count++] = p.Item2;
         }
-        if (count is < 30 or > 320) return null;
+        // 外圈容易被特效染暗，额外核对十字的四个方向，避免把色块当图标。
+        if (count is < 30 or > 320 || left < 6 || right < 6 || top < 6 || bottom < 6) return null;
         r[..count].Sort();
         g[..count].Sort();
         b[..count].Sort();
