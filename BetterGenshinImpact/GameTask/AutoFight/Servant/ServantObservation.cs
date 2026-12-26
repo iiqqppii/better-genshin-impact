@@ -9,9 +9,13 @@ internal sealed record ServantFrame(long Time, double? Bond, int Increases, int 
     bool Red, SkillCdState Skill, BurstReadyState Burst, double? Seconds = null,
     Facing? Facing = null, bool HudHidden = false, double? PreviousBond = null,
     long? LastChange = null, long? QuietThrough = null, long? SkillsAt = null,
-    long? WeaponGainAt = null)
+    long? WeaponGainAt = null, long? FullBondAt = null)
 {
     public bool Fresh(long now) => now - Time < 250;
+
+    // 优先用实际满契的采样时间。稳定值可能因防抖停在 200%，按键时已不满。
+    public bool FullBondSince(long since) =>
+        FullBondAt is { } full ? full == Time || full >= since : Bond >= 200;
 
     // 区间左端也必须在本段连续普攻内，不能把前一分支的静止时间带进来。
     public bool QuietDuring(long normalSince) => QuietThrough - normalSince >= ServantObservation.QuietMs;
@@ -21,6 +25,7 @@ internal sealed record ServantFrame(long Time, double? Bond, int Increases, int 
 internal sealed class ServantObservation
 {
     public const int QuietMs = 1500;
+    public const int WeaponWindowMs = 1000;
     private long? _redSince;
     private long? _lastIdentity;
     private long? _lastValid;
@@ -28,6 +33,8 @@ internal sealed class ServantObservation
     private double? _previous;
     private long? _lastChange;
     private long? _weaponGainAt;
+    private long? _fullBondAt;
+    private double? _beforeGap;
     private long? _stableSince;
     private long? _quietThrough;
     private int _candidate;
@@ -45,19 +52,37 @@ internal sealed class ServantObservation
 
     public void Reset()
     {
+        // 切人、离开主界面和回点时，专武也不能跨角色或跨场景比较。
+        _beforeGap = null;
+        _lastValid = _weaponGainAt = _fullBondAt = null;
+        ClearBaseline();
+    }
+
+    private void ClearBaseline()
+    {
         _stable = _previous = null;
         _candidate = 0;
-        _lastValid = _redSince = _lastChange = _stableSince = _quietThrough = _weaponGainAt = null;
+        _redSince = _lastChange = _stableSince = _quietThrough = null;
         // 增减计数单调递增。丢失基准后第一帧只建基准，不能把换人当成一次增减。
     }
 
     public ServantFrame Observe(long now, double? bond, bool red, SkillCdState skill, BurstReadyState burst,
         double? seconds = null, Facing? facing = null, long? skillsAt = null)
     {
-        if (now - _lastValid >= 250) Reset();
+        if (_stable.HasValue && now - _lastValid >= 250)
+        {
+            _beforeGap = _stable;
+            ClearBaseline();
+        }
         _redSince = red ? _redSince ?? now : null;
         if (bond is { } value)
         {
+            // 即使从 199% 到满契也要保留证据，不改变普攻增减计数和静止计时的防抖阈值。
+            if (value >= 200) _fullBondAt = now;
+            // 特效遮住契条时，只为 25% 专武增契保留短时基准。普通增减和静止计时仍重新开始。
+            if (now - _lastValid <= WeaponWindowMs && value - _beforeGap is >= 20 and <= 30)
+                _weaponGainAt = now;
+            _beforeGap = null;
             _lastValid = now;
             _stable ??= value;
             _stableSince ??= now;
@@ -87,6 +112,6 @@ internal sealed class ServantObservation
 
         return new(now, _stable, _increases, _decreases, now - _redSince >= 100, skill, burst, seconds, facing,
             PreviousBond: _previous, LastChange: _lastChange, QuietThrough: _quietThrough, SkillsAt: skillsAt,
-            WeaponGainAt: _weaponGainAt);
+            WeaponGainAt: _weaponGainAt, FullBondAt: _fullBondAt);
     }
 }

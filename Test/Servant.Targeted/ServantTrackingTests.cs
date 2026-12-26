@@ -129,6 +129,37 @@ public class ServantTrackingTests
     }
 
     [Fact]
+    public void LateGainRecoveredAfterBriefMissingSamplesStillReleasesSkill()
+    {
+        var run = new Run("w(2)") { Skill = SkillCdState.Ready };
+        Assert.Equal(Checkpoint.OpeningComplete, run.Advance(110, 50));
+        Assert.Equal(Checkpoint.None, run.Advance(1600, 50));
+        Assert.Equal(Phase.High, run.Combat.Current);
+        Assert.Equal(Checkpoint.None, run.Advance(400, null));
+        Assert.Equal(Checkpoint.None, run.Advance(20, 75));
+        Assert.Single(run.Keys.Where(k => k.Item1 == Button.Skill));
+        Assert.False(run.Combat.WeaponAvailable(run.Now));
+    }
+
+    [Fact]
+    public void ShortGapDoesNotTurnARebaseIntoANormalHitOrCarryItAcrossSwitches()
+    {
+        var observation = new ServantObservation();
+        ServantFrame Read(long t, double? value) => observation.Observe(t, value, false,
+            SkillCdState.Ready, BurstReadyState.Unknown);
+        Read(0, 10);
+        Assert.Null(Read(260, null).Bond);
+        var after = Read(400, 35);
+        Assert.Equal(400L, after.WeaponGainAt);
+        Assert.Equal(0, after.Increases);
+        Assert.Null(after.LastChange);
+        Read(700, null);
+        observation.Reset();
+        Assert.Null(Read(750, 60).WeaponGainAt);
+        Assert.Null(Read(1800, 85).WeaponGainAt);
+    }
+
+    [Fact]
     public void SnapshotKeepsTheStartingValueAndBothCountsAcrossActions()
     {
         var run = new Run("a(0.2)");
