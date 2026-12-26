@@ -151,6 +151,32 @@ public class ServantTrackingTests
     }
 
     private static readonly Scalar Pink = new(138, 140, 255);
+
+    [Theory]
+    [InlineData(19.99, false)]
+    [InlineData(20, true)]
+    [InlineData(25, true)]
+    [InlineData(30, true)]
+    [InlineData(30.01, false)]
+    [InlineData(150, false)]
+    [InlineData(150.01, true)]
+    public void WeaponGainUsesConfirmedPercentagePointsAndKeepsTheFirstHit(double gain, bool matches)
+    {
+        var observer = new ServantObservation();
+        ServantFrame Read(long t, double bond) =>
+            observer.Observe(t, bond, false, SkillCdState.Unknown, BurstReadyState.Unknown);
+        Read(0, 0);
+        Read(20, gain);
+        Read(40, gain);
+        Read(60, gain - 5);
+        var end = Read(80, gain - 5);
+        Assert.Equal(1, end.Increases);
+        Assert.Equal(1, end.Decreases);
+        Assert.Equal(matches ? 20L : (long?)null, end.WeaponGainAt);
+        observer.Reset();
+        Assert.Null(Read(100, gain).WeaponGainAt);
+    }
+
     private static readonly Scalar Shifted = new(109, 106, 231);
     private static Mat Screen()
     {

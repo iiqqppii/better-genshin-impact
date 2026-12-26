@@ -8,7 +8,8 @@ internal readonly record struct Facing(double Arrow, double Camera);
 internal sealed record ServantFrame(long Time, double? Bond, int Increases, int Decreases,
     bool Red, SkillCdState Skill, BurstReadyState Burst, double? Seconds = null,
     Facing? Facing = null, bool HudHidden = false, double? PreviousBond = null,
-    long? LastChange = null, long? QuietThrough = null, long? SkillsAt = null)
+    long? LastChange = null, long? QuietThrough = null, long? SkillsAt = null,
+    long? WeaponGainAt = null)
 {
     public bool Fresh(long now) => now - Time < 250;
 
@@ -26,6 +27,7 @@ internal sealed class ServantObservation
     private double? _stable;
     private double? _previous;
     private long? _lastChange;
+    private long? _weaponGainAt;
     private long? _stableSince;
     private long? _quietThrough;
     private int _candidate;
@@ -45,7 +47,7 @@ internal sealed class ServantObservation
     {
         _stable = _previous = null;
         _candidate = 0;
-        _lastValid = _redSince = _lastChange = _stableSince = _quietThrough = null;
+        _lastValid = _redSince = _lastChange = _stableSince = _quietThrough = _weaponGainAt = null;
         // 增减计数单调递增。丢失基准后第一帧只建基准，不能把换人当成一次增减。
     }
 
@@ -65,6 +67,8 @@ internal sealed class ServantObservation
             {
                 if (delta > 0) _increases++;
                 else _decreases++;
+                // 保留符合专武幅度的那次增契，避免第二段重击或随后的减契覆盖它。
+                if (delta is >= 20 and <= 30 or > 150) _weaponGainAt = now;
                 _previous = _stable;
                 _stable = value;
                 _lastChange = _stableSince = now;
@@ -82,6 +86,7 @@ internal sealed class ServantObservation
         }
 
         return new(now, _stable, _increases, _decreases, now - _redSince >= 100, skill, burst, seconds, facing,
-            PreviousBond: _previous, LastChange: _lastChange, QuietThrough: _quietThrough, SkillsAt: skillsAt);
+            PreviousBond: _previous, LastChange: _lastChange, QuietThrough: _quietThrough, SkillsAt: skillsAt,
+            WeaponGainAt: _weaponGainAt);
     }
 }

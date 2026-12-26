@@ -29,6 +29,7 @@ public class ServantTests
         Assert.False(group.ArlecchinoAutoEnabled);
         Assert.False(original.CollectOpening);
         Assert.Equal(60, original.CollectBelow);
+        Assert.Equal(600, original.ChargeDelayMs);
         Assert.Equal(5, original.CooldownForBurst);
         Assert.Equal(400, original.BeforeCheckMs);
         Assert.Equal(135, original.TurnDegrees);
@@ -51,10 +52,10 @@ public class ServantTests
         public long Time;
         public ServantFrame Frame = new(0, 80, 0, 0, false, SkillCdState.Ready, BurstReadyState.Unknown);
 
-        public Fight(bool openingCharge = false)
+        public Fight(bool openingCharge = false, int chargeDelayMs = 0)
         {
             var options = new ServantOptions(ServantScript.Parse("w(0.1)"), ServantScript.Parse("a(0.2)"),
-                ServantScript.Parse(ServantScript.Search), openingCharge, 60, 5, 400, 135);
+                ServantScript.Parse(ServantScript.Search), openingCharge, 60, 5, 400, 135, ChargeDelayMs: chargeDelayMs);
             Combat = new(options, (key, stroke) => Sent.Add((key, stroke)));
         }
 
@@ -271,6 +272,51 @@ public class ServantTests
     }
 
     [Fact]
+    public void LowBondChargeDelayStartsAtThePressAndDoesNotNeedSkillClassification()
+    {
+        var f = new Fight(chargeDelayMs: 650);
+        f.Frame = f.Frame with { Bond = 59 };
+        f.OpenWithSkill();
+        f.Frame = f.Frame with { Skill = SkillCdState.Unknown };
+        f.Tick(649);
+        Assert.Equal((Button.Skill, Stroke.Press), f.Sent.Last());
+        f.Tick(1);
+        Assert.Equal((Button.Attack, Stroke.Down), f.Sent.Last());
+        f.Tick(449);
+        Assert.Equal((Button.Attack, Stroke.Down), f.Sent.Last());
+        f.Tick(1);
+        Assert.Equal((Button.Attack, Stroke.Up), f.Sent.Last());
+        Assert.DoesNotContain((Button.A, Stroke.Down), f.Sent);
+    }
+
+    [Fact]
+    public void LateLowBondInterruptsNormalWithoutWaitingForTheCooldownRead()
+    {
+        var f = new Fight(chargeDelayMs: 600);
+        f.OpenWithSkill();
+        f.Frame = f.Frame with { Bond = 59, Skill = SkillCdState.Unknown };
+        f.Tick(30);
+        Assert.Equal(Phase.Collect, f.Combat.Current);
+        f.Tick(570);
+        Assert.Equal((Button.Attack, Stroke.Down), f.Sent.Last());
+        Assert.DoesNotContain((Button.A, Stroke.Down), f.Sent);
+    }
+
+    [Fact]
+    public void EmergencyDuringChargeDelayDoesNotStartAChargeOrRepeatE()
+    {
+        var f = new Fight(chargeDelayMs: 600);
+        f.Frame = f.Frame with { Bond = 35 };
+        f.OpenWithSkill();
+        f.Frame = f.Frame with { Red = true, Burst = BurstReadyState.Ready };
+        f.Tick(250);
+        Assert.Equal(Phase.ConfirmBurst, f.Combat.Current);
+        Assert.Equal((Button.Burst, Stroke.Press), f.Sent.Last());
+        Assert.Single(f.Sent.Where(k => k.Item1 == Button.Skill));
+        Assert.DoesNotContain((Button.Attack, Stroke.Down), f.Sent);
+    }
+
+    [Fact]
     public void SuccessfulChargeWaitsForObservationAndTracksWeaponWindow()
     {
         var f = new Fight(true);
@@ -279,13 +325,79 @@ public class ServantTests
         f.Tick(100);
         f.Tick();
         f.Tick(450);
-        f.Frame = f.Frame with { Increases = 2 };
+        long trigger = f.Time + 149;
+        f.Frame = f.Frame with { Increases = 2, Bond = 105, WeaponGainAt = trigger };
         f.Tick(149);
         Assert.True(f.Combat.Pending);
         f.Tick(1);
         Assert.False(f.Combat.Pending);
-        Assert.False(f.Combat.WeaponAvailable(f.Time + 13999));
-        Assert.True(f.Combat.WeaponAvailable(f.Time + 14000));
+        Assert.False(f.Combat.WeaponAvailable(trigger + 13999));
+        Assert.True(f.Combat.WeaponAvailable(trigger + 14000));
+    }
+
+    [Theory]
+    [InlineData(0, 25, nameof(Phase.Search))]
+    [InlineData(5, 25, nameof(Phase.Search))]
+    [InlineData(6, 25, nameof(Phase.High))]
+    [InlineData(5, 151, nameof(Phase.High))]
+    [InlineData(5, 150, nameof(Phase.Probe))]
+    [InlineData(5, 130, nameof(Phase.Probe))]
+    [InlineData(5, 31, nameof(Phase.Probe))]
+    public void OnlyWeaponSizedCollectionGainsSkipTheNextProbe(int start, int gain, string expected)
+    {
+        var f = new Fight();
+        f.Frame = f.Frame with { Bond = start };
+        f.OpenWithSkill();
+        f.Tick();
+        var observer = new ServantObservation();
+        observer.Observe(f.Time, start, false, SkillCdState.Cooldown, BurstReadyState.Unknown);
+        var up = observer.Observe(f.Time + 100, start + gain, false, SkillCdState.Cooldown, BurstReadyState.Unknown);
+        f.Frame = up with { Increases = f.Frame.Increases + up.Increases };
+        f.Tick(100);
+        f.Until(Phase.Main);
+        Assert.False(f.Combat.Pending);
+        Assert.Single(f.Sent.Where(k => k == (Button.Attack, Stroke.Down)));
+        f.Frame = f.Frame with { Skill = SkillCdState.Ready };
+        f.Tick(1000);
+        Assert.Equal(expected, f.Combat.Current.ToString());
+    }
+
+    [Fact]
+    public void ProbeGainStartsCooldownAtTheFirstHitAndCollectionDoesNotExtendIt()
+    {
+        var f = new Fight();
+        f.ToProbe(10);
+        f.Tick();
+        f.Tick(200);
+        long first = f.Time + 300;
+        f.Frame = f.Frame with { Increases = 1, Bond = 35, WeaponGainAt = first };
+        f.Tick(300);
+        Assert.False(f.Combat.WeaponAvailable(first));
+        f.Until(Phase.Skill);
+        f.Tick();
+        Assert.Equal(Phase.Collect, f.Combat.Current);
+        f.Tick();
+        f.Frame = f.Frame with { Increases = 2, Bond = 60, WeaponGainAt = f.Time + 200, Skill = SkillCdState.Cooldown };
+        f.Tick(200);
+        f.Until(Phase.Main);
+        Assert.False(f.Combat.WeaponAvailable(first + 13999));
+        Assert.True(f.Combat.WeaponAvailable(first + 14000));
+        f.Frame = f.Frame with { Skill = SkillCdState.Ready };
+        f.Tick((int)(first + 14000 - f.Time));
+        Assert.Equal(Phase.Probe, f.Combat.Current);
+    }
+
+    [Fact]
+    public void GainBeforeTheChargeDoesNotStartWeaponCooldown()
+    {
+        var f = new Fight(chargeDelayMs: 600);
+        f.Frame = f.Frame with { Bond = 10 };
+        f.OpenWithSkill();
+        f.Frame = f.Frame with { Increases = 2, Bond = 35, WeaponGainAt = f.Time + 200, Skill = SkillCdState.Cooldown };
+        f.Tick(200);
+        f.Tick(400);
+        f.Until(Phase.RetryNormal);
+        Assert.True(f.Combat.WeaponAvailable(f.Time));
     }
 
     [Fact]
@@ -362,8 +474,10 @@ public class ServantTests
         f.Frame = f.Frame with { Skill = SkillCdState.Unknown, Bond = null };
         f.Tick(1500);
         Assert.Equal((Button.Skill, Stroke.Press), f.Sent[^1]);
+        // check 前 31% 虽然走高契索敌分支，但低于 60% 收契阈值。
+        Assert.Equal(Phase.Collect, f.Combat.Current);
         f.Tick();
-        Assert.Equal((Button.A, Stroke.Down), f.Sent[^1]);
+        Assert.Equal((Button.Attack, Stroke.Down), f.Sent[^1]);
     }
 
     [Theory]

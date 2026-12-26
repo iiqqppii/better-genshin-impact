@@ -1,4 +1,5 @@
 using BetterGenshinImpact.Core.Config;
+using BetterGenshinImpact.GameTask.AutoFight.Servant;
 using BetterGenshinImpact.Helpers;
 using BetterGenshinImpact.Service.Interface;
 using BetterGenshinImpact.View.Windows;
@@ -67,6 +68,9 @@ public class ConfigService : IConfigService
         AllowTrailingCommas = true,
         ReadCommentHandling = JsonCommentHandling.Skip,
     };
+
+    internal static readonly ServantConfigStore ServantFiles = new(JsonOptions,
+        e => Serilog.Log.Warning(e, "读取仆人独立设置失败，保留当前配置"));
 
     private readonly object _initLocker = new();
 
@@ -191,6 +195,7 @@ public class ConfigService : IConfigService
             }
 
             config.AutoPickConfig.MigrateLegacyConfig();
+            ServantFiles.Load(Global.UserRoot, config.AutoFightConfig);
             Config = config;
             return config;
         }
@@ -215,9 +220,11 @@ public class ConfigService : IConfigService
         // 非当前实例：保持旧接口语义，直接序列化并写入
         try
         {
-            var json = JsonSerializer.Serialize(config, JsonOptions);
+            var json = JsonSerializer.Serialize(config, ServantFiles.MainOptions);
+            var servant = ServantFiles.Snapshot(config.AutoFightConfig);
             lock (_fileLocker)
             {
+                ServantFiles.Save(Global.UserRoot, servant);
                 WriteJsonAtomically(json);
             }
         }
@@ -346,8 +353,8 @@ public class ConfigService : IConfigService
         {
             // 版本号必须在序列化之前读取：序列化期间发生的改动会使版本号更大，从而继续被视为未保存
             var seq = Interlocked.Read(ref _changeSeq);
-            var json = JsonSerializer.Serialize(Config!, JsonOptions);
-            return new ConfigSnapshot(seq, json);
+            var json = JsonSerializer.Serialize(Config!, ServantFiles.MainOptions);
+            return new ConfigSnapshot(seq, json, ServantFiles.Snapshot(Config!.AutoFightConfig));
         }
     }
 
@@ -444,6 +451,7 @@ public class ConfigService : IConfigService
 
             try
             {
+                ServantFiles.Save(Global.UserRoot, snapshot.Servant);
                 WriteJsonAtomically(snapshot.Json);
                 Interlocked.Exchange(ref _persistedSeq, snapshot.Seq);
             }
@@ -592,7 +600,7 @@ public class ConfigService : IConfigService
 
     /// <param name="Seq">生成快照时的改动版本号</param>
     /// <param name="Json">序列化后的配置内容</param>
-    private sealed record ConfigSnapshot(long Seq, string Json);
+    private sealed record ConfigSnapshot(long Seq, string Json, string Servant);
 
     private sealed record SnapshotResult(ConfigSnapshot? Snapshot, Exception? Error);
 }

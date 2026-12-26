@@ -12,6 +12,7 @@ internal sealed class ServantSequence(Action<Button, Stroke> send)
     private long _remaining;
     private long? _last;
     private bool _paused;
+    public long? AttackStartedAt { get; private set; }
 
     public void Start(Step[] steps)
     {
@@ -36,6 +37,7 @@ internal sealed class ServantSequence(Action<Button, Stroke> send)
         _steps = [];
         _index = 0;
         _remaining = 0;
+        AttackStartedAt = null;
         _last = null;
         _paused = false;
     }
@@ -65,6 +67,7 @@ internal sealed class ServantSequence(Action<Button, Stroke> send)
                 return false;
             }
             if (step.Stroke == Stroke.Down) _held.Add(step.Button);
+            if (step is { Button: Button.Attack, Stroke: Stroke.Down }) AttackStartedAt = now;
             send(step.Button, step.Stroke);
             if (step.Stroke == Stroke.Up) _held.Remove(step.Button);
         }

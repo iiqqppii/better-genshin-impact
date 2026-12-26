@@ -77,7 +77,7 @@ public partial class RemoteConfigEditWindow : FluentWindow
             throw new InvalidOperationException("远程配置包缺少 scriptGroupJson");
         }
 
-        _remoteGroup = ScriptGroup.FromJson(scriptGroupJson);   // 临时对象，不落盘
+        _remoteGroup = ScriptGroup.FromJson(scriptGroupJson, loadLocalSettings: false);   // 临时对象，不落盘
         _remoteHoeingConfig = string.IsNullOrEmpty(autoHoeingConfigJson)
             ? new AutoHoeingConfig()
             : JsonSerializer.Deserialize<AutoHoeingConfig>(autoHoeingConfigJson, ConfigService.JsonOptions)

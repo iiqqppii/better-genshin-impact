@@ -23,6 +23,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     private double _beforeAttack;
     private long _since;
     private long _lastSkill = -900;
+    private double? _bondAtCheck;
     private long _lastBurst = -1500;
     private long? _hiddenSince;
     private long? _confirmSkill;
@@ -59,6 +60,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         _sequence.Stop();
         _started = true;
         _confirmSkill = null;
+        _bondAtCheck = null;
         Current = Phase.Main;
         return Checkpoint.Returned;
     }
@@ -68,6 +70,18 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         Current = phase;
         _actionStart = frame;
         _sequence.Start(steps);
+    }
+
+    private void AfterProbeMiss(long now, ServantFrame frame)
+    {
+        if (frame.Bond > 30)
+            Begin(Phase.High, frame, options.Normal);
+        else
+        {
+            _rounds = _hits = 0;
+            _since = now;
+            Current = Phase.Search;
+        }
     }
 
     private Checkpoint Handoff(Checkpoint reason, Phase next)
@@ -105,11 +119,6 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         _confirmSkill = null;
         SkillConfirmedAt = sampledAt;
         Pending = true;
-        if (Current == Phase.Normal && f.Bond < options.CollectBelow)
-        {
-            _sequence.Stop();
-            Current = Phase.Main;
-        }
     }
 
     private void Burst(long now)
@@ -124,6 +133,8 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     public Checkpoint Tick(long now, ServantFrame? frame)
     {
         var result = Advance(now, frame);
+        if (result is Checkpoint.OpeningHit or Checkpoint.TargetFound)
+            _bondAtCheck = frame?.Bond;
         if (result != Checkpoint.None || Current is not (Phase.Main or Phase.Normal))
             EndNormalRun();
         return result;
@@ -158,6 +169,11 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
             Current = Phase.Main;
         }
 
+        // 只记录实际按下重击后的增契。用增契帧计时，冷却期内收契不会重置计时。
+        if (Current is Phase.Probe or Phase.Collect or Phase.RetryCollect &&
+            f.WeaponGainAt is { } gain && gain > _sequence.AttackStartedAt && WeaponAvailable(gain))
+            _weaponAt = gain;
+
         ConfirmSkill(f);
         if (Current == Phase.Emergency)
         {
@@ -191,12 +207,33 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         // check 只判断战斗是否结束。续接已决定的 E 时无需再读 E 或等契量恢复。
         if (Current is Phase.OpeningSkill or Phase.Skill)
         {
+            // check 的界面切换可能让第一帧契量暂时未知，沿用交接时的有效读数。
+            var bond = f.Bond ?? _bondAtCheck;
+            _bondAtCheck = null;
             PressSkill(now);
-            if ((Current == Phase.OpeningSkill && options.CollectOpening) || f.Bond < options.CollectBelow)
+            if ((Current == Phase.OpeningSkill && options.CollectOpening) || bond < options.CollectBelow)
                 Begin(Phase.Collect, f, ServantScript.Collect);
             else
                 Begin(Phase.Normal, f, options.Normal);
             return Checkpoint.None;
+        }
+
+        // 低契读数晚于 E 到达时，也不等普攻单元结束或 E 冷却确认。
+        if (Current == Phase.Normal && (_confirmSkill.HasValue || Pending) && f.Bond < options.CollectBelow)
+        {
+            if (Pending && canBurst && LowBondBurst(f))
+            {
+                Burst(now);
+                return Checkpoint.None;
+            }
+            Begin(Phase.Collect, f, ServantScript.Collect);
+        }
+
+        if (Current == Phase.Collect && _sequence.AttackStartedAt == null)
+        {
+            // 从 E 按键计时，期间仍可响应红血、回点和取消。重击前重新取基准。
+            if (now - _lastSkill < options.ChargeDelayMs) return Checkpoint.None;
+            _actionStart = f;
         }
 
         if (f.Bond == null && Current != Phase.Opening)
@@ -236,7 +273,10 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
                 else if (Pending && f.Bond < options.CollectBelow)
                     Begin(Phase.Collect, f, ServantScript.Collect);
                 else if (!_needNormal && f.Skill == SkillCdState.Ready && now - _lastSkill >= 900)
-                    Begin(Phase.Probe, f, ServantScript.Probe);
+                {
+                    if (WeaponAvailable(now)) Begin(Phase.Probe, f, ServantScript.Probe);
+                    else AfterProbeMiss(now, f);
+                }
                 else
                     Begin(Phase.Normal, f, options.Normal);
                 break;
@@ -255,17 +295,8 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
             case Phase.Probe:
                 if (!_sequence.Complete(now)) break;
                 if (f.Increases > _actionStart.Increases)
-                {
-                    _weaponAt = now;
                     Current = Phase.Skill;
-                }
-                else if (f.Bond > 30) Begin(Phase.High, f, options.Normal);
-                else
-                {
-                    _rounds = _hits = 0;
-                    _since = now;
-                    Current = Phase.Search;
-                }
+                else AfterProbeMiss(now, f);
                 break;
             case Phase.High:
                 if (f.Decreases > _actionStart.Decreases) return Handoff(Checkpoint.TargetFound, Phase.Skill);
@@ -280,8 +311,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
             case Phase.Collect:
             case Phase.RetryCollect:
                 if (!_sequence.Complete(now)) break;
-                if (f.Increases > _actionStart.Increases) _weaponAt = now;
-                else if (Current == Phase.Collect)
+                if (f.Increases == _actionStart.Increases && Current == Phase.Collect)
                 {
                     Begin(Phase.RetryNormal, f, options.Normal);
                     break;

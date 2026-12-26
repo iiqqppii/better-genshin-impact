@@ -5,6 +5,7 @@ using System.Collections.Specialized;
 using System.Text.Json;
 using System.IO;
 using System.Text;
+using BetterGenshinImpact.Core.Config;
 using BetterGenshinImpact.Service;
 using CommunityToolkit.Mvvm.ComponentModel;
 using JsonSerializer = System.Text.Json.JsonSerializer;
@@ -56,16 +57,20 @@ public partial class ScriptGroup : ObservableObject
 
     public void WriteToFileAtomically(string filePath)
     {
-        var json = ToJson();
         var fullPath = Path.GetFullPath(filePath);
         var directory = Path.GetDirectoryName(fullPath)
                         ?? throw new ArgumentException("配置组文件路径无效", nameof(filePath));
+        var local = string.Equals(directory, Global.Absolute(@"User\ScriptGroup"), StringComparison.OrdinalIgnoreCase);
+        var json = local ? JsonSerializer.Serialize(this, ConfigService.ServantFiles.MainOptions) : ToJson();
         Directory.CreateDirectory(directory);
 
         var tempPath = Path.Combine(directory, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
         try
         {
             File.WriteAllText(tempPath, json, Utf8WithoutBom);
+            if (local)
+                ConfigService.ServantFiles.Save(Global.UserRoot,
+                    ConfigService.ServantFiles.Snapshot(Config.PathingConfig.AutoFightConfig), Name);
             File.Move(tempPath, fullPath, overwrite: true);
         }
         finally
@@ -74,9 +79,11 @@ public partial class ScriptGroup : ObservableObject
         }
     }
 
-    public static ScriptGroup FromJson(string json)
+    public static ScriptGroup FromJson(string json, bool loadLocalSettings = true)
     {
         var group = JsonSerializer.Deserialize<ScriptGroup>(json, ConfigService.JsonOptions) ?? throw new Exception("解析配置组JSON配置失败");
+        if (loadLocalSettings && !string.IsNullOrWhiteSpace(group.Name))
+            ConfigService.ServantFiles.Load(Global.UserRoot, group.Config.PathingConfig.AutoFightConfig, group.Name);
         ResetGroupInfo(group);
         NormalizeSoloTaskSettings(group);
         return group;

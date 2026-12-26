@@ -47,6 +47,12 @@
                               Text="{i18n:T 放 E 后，生命之契低于此值时重击收契（1～200%）}" />
             </DockPanel>
             <DockPanel Margin="0,8,0,0">
+                <ui:NumberBox Style="{StaticResource ValueBox}" Minimum="0" Maximum="10" SmallChange="0.05"
+                              Value="{Binding ServantChargeDelay, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                <ui:TextBlock VerticalAlignment="Center" TextWrapping="Wrap"
+                              Text="{i18n:T '放 E 后多久重击（秒，0 为立即重击）'}" />
+            </DockPanel>
+            <DockPanel Margin="0,8,0,0">
                 <ui:NumberBox Style="{StaticResource ValueBox}" Minimum="0" Maximum="30" SmallChange="1"
                               Value="{Binding ServantCooldownForBurst, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                 <ui:TextBlock VerticalAlignment="Center" TextWrapping="Wrap"

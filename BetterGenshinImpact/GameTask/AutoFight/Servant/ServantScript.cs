@@ -87,4 +87,4 @@ internal static class ServantScript
 /// <summary>每场只解析一次。配置组与全局使用各自的快照。</summary>
 internal sealed record ServantOptions(Step[] Opening, Step[] Normal, Step[] Search,
     bool CollectOpening, int CollectBelow, double CooldownForBurst, int BeforeCheckMs, int TurnDegrees,
-    bool CheckActiveAvatar = true);
+    bool CheckActiveAvatar = true, int ChargeDelayMs = 600);
