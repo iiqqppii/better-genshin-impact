@@ -8,9 +8,15 @@ internal static class ServantBondDetector
     // CaptureContent 已归一到 1080p。横条在右侧斜角之前结束，斜角不计入长度。
     private const int Left = 810, Right = 1110;
     private const int Width = Right - Left;
+    private const int LowBondWidth = 37;
     private static readonly Scalar LowerRgb = new(252, 120, 120);
     private static readonly Scalar UpperRgb = new(255, 160, 160);
     private static readonly int[] RingOffsets = BuildRingOffsets();
+
+    // 只校准低契分界，收契阈值和专武增契仍使用原来的百分比换算。
+    private static double ToPercent(double width) => Math.Min(200, width * 200 / 220);
+
+    public static bool IsLow(double? bond) => bond <= ToPercent(LowBondWidth);
 
     public static double? Read(Mat image, bool red)
     {
@@ -88,7 +94,7 @@ internal static class ServantBondDetector
             lowerWidth = RefineWidth(calibrated, edge, b.End, 18, 21) ?? lowerWidth;
             if (Math.Abs(upperWidth - lowerWidth) > tolerance) return null;
         }
-        return Math.Min(200, (upperWidth + lowerWidth) / 2 * 200 / 220);
+        return ToPercent((upperWidth + lowerWidth) / 2);
     }
 
     // 两条线的起点已相互印证。只在边缘附近按红绿差估算覆盖率，减少混色引起的跳变。

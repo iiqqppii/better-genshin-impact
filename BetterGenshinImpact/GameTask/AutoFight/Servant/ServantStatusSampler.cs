@@ -44,7 +44,7 @@ internal sealed class ServantStatusSampler<TFrame>(Func<TFrame, bool>? isActive,
         Skill = readSkill(frame);
         // 仅低契 Q 与 E 冷却重置确认需要秒数，不读取 Q 的冷却数字。
         if (Skill == SkillCdState.Cooldown && readCooldown &&
-            (bond is <= 30 && Burst == BurstReadyState.Ready || fast))
+            (ServantBondDetector.IsLow(bond) && Burst == BurstReadyState.Ready || fast))
         {
             double seconds = readSeconds(frame);
             if (seconds is > 0 and <= 30) Seconds = seconds;

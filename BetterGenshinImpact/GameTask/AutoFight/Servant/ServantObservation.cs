@@ -9,9 +9,11 @@ internal sealed record ServantFrame(long Time, double? Bond, int Increases, int 
     bool Red, SkillCdState Skill, BurstReadyState Burst, double? Seconds = null,
     Facing? Facing = null, bool HudHidden = false, double? PreviousBond = null,
     long? LastChange = null, long? QuietThrough = null, long? SkillsAt = null,
-    long? WeaponGainAt = null, long? FullBondAt = null)
+    long? WeaponGainAt = null, long? FullBondAt = null, double? SampledBond = null)
 {
     public bool Fresh(long now) => now - Time < 250;
+
+    public bool IsLowBond => ServantBondDetector.IsLow(SampledBond ?? Bond);
 
     // 优先用实际满契的采样时间。稳定值可能因防抖停在 200%，按键时已不满。
     public bool FullBondSince(long since) =>
@@ -30,6 +32,7 @@ internal sealed class ServantObservation
     private long? _lastIdentity;
     private long? _lastValid;
     private double? _stable;
+    private double? _sampledBond;
     private double? _previous;
     private long? _lastChange;
     private long? _weaponGainAt;
@@ -60,7 +63,7 @@ internal sealed class ServantObservation
 
     private void ClearBaseline()
     {
-        _stable = _previous = null;
+        _stable = _sampledBond = _previous = null;
         _candidate = 0;
         _redSince = _lastChange = _stableSince = _quietThrough = null;
         // 增减计数单调递增。丢失基准后第一帧只建基准，不能把换人当成一次增减。
@@ -101,6 +104,9 @@ internal sealed class ServantObservation
             }
             else _candidate = direction;
 
+            // 38px 到 37px 不够一次有效减契，但已跨过低契分界。短暂遮挡时保留最近确认的读数。
+            if (!Confirming) _sampledBond = value;
+
             // 保存最近已证实的静止区间终点。即便之后又变化，战斗线程也不会漏掉这次检查。
             if (now - _stableSince >= QuietMs) _quietThrough = now;
         }
@@ -112,6 +118,6 @@ internal sealed class ServantObservation
 
         return new(now, _stable, _increases, _decreases, now - _redSince >= 100, skill, burst, seconds, facing,
             PreviousBond: _previous, LastChange: _lastChange, QuietThrough: _quietThrough, SkillsAt: skillsAt,
-            WeaponGainAt: _weaponGainAt, FullBondAt: _fullBondAt);
+            WeaponGainAt: _weaponGainAt, FullBondAt: _fullBondAt, SampledBond: _sampledBond);
     }
 }

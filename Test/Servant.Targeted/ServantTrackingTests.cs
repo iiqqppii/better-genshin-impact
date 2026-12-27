@@ -229,6 +229,61 @@ public class ServantTrackingTests
         Cv2.Rectangle(image, new Rect(1082, 964, 20, 6), color, -1);
     }
 
+    [Theory]
+    [InlineData(35, 35, true)]
+    [InlineData(36, 38, true)]
+    [InlineData(37, 37, true)]
+    [InlineData(38, 37, false)]
+    [InlineData(39, 39, false)]
+    public void LowBondUsesMeanWidthForBothCooldownReadingAndBurst(int top, int bottom, bool low)
+    {
+        using var image = Screen();
+        Icon(image, Pink);
+        Bars(image, top, bottom, Pink);
+        var bond = ServantBondDetector.Read(image, false);
+        Assert.Equal((top + bottom) / 2d * 200 / 220, bond!.Value, 5);
+
+        var sampler = new ServantStatusSampler<int>(null, _ => SkillCdState.Cooldown,
+            _ => BurstReadyState.Ready, _ => 10);
+        sampler.Sample(0, 0, bond, true, false);
+        Assert.Equal(low, sampler.Seconds.HasValue);
+        var run = new Run("a(0.2)");
+        var frame = run.Tracker.Observe(0, bond, false, sampler.Skill, sampler.Burst, sampler.Seconds);
+        Assert.Equal(low, run.Combat.LowBondBurst(frame));
+    }
+
+    [Theory]
+    [InlineData(38, 37, true)]
+    [InlineData(37, 38, false)]
+    public void OnePixelCrossingChangesOnlyLowBondClassification(int start, int end, bool low)
+    {
+        var run = new Run("a(0.2)");
+        run.Read(start * 200d / 220);
+        run.Now += 30;
+        var frame = run.Read(end * 200d / 220);
+        Assert.Equal(low, frame.IsLowBond);
+        Assert.Equal(0, frame.Increases);
+        Assert.Equal(0, frame.Decreases);
+        Assert.Null(frame.LastChange);
+        Assert.Null(frame.WeaponGainAt);
+        run.Now += 30;
+        Assert.Equal(low, run.Read(null).IsLowBond);
+        run.Now += 220;
+        Assert.False(run.Read(null).IsLowBond);
+    }
+
+    [Fact]
+    public void UnknownOrUnconfirmedDropDoesNotTriggerLowBond()
+    {
+        var run = new Run("a(0.2)");
+        Assert.False(run.Read(null).IsLowBond);
+        run.Read(80);
+        run.Now += 30;
+        Assert.False(run.Read(0).IsLowBond);
+        run.Now += 30;
+        Assert.True(run.Read(0).IsLowBond);
+    }
+
     [Fact]
     public void UsesInnerEmblemColorOnlyOnFramesWithIcon()
     {

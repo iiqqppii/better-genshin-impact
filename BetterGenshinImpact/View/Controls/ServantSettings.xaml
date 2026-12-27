@@ -56,7 +56,7 @@
                 <ui:NumberBox Style="{StaticResource ValueBox}" Minimum="0" Maximum="30" SmallChange="1"
                               Value="{Binding ServantCooldownForBurst, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                 <ui:TextBlock VerticalAlignment="Center" TextWrapping="Wrap"
-                              Text="{i18n:T 生命之契不超过 30% 时，E 剩余冷却大于此值才放 Q（秒）}" />
+                              Text="{i18n:T 契条平均宽度不超过 37 像素（按 1080p 计）且 E 剩余冷却大于此值时放 Q（秒）}" />
             </DockPanel>
             <DockPanel Margin="0,8,0,0">
                 <ui:ToggleSwitch DockPanel.Dock="Right" IsChecked="{Binding ServantCollectOpening, Mode=TwoWay}" />

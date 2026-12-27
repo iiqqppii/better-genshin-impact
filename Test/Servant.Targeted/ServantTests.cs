@@ -101,7 +101,10 @@ public class ServantTests
     [InlineData(0, 5d, false)]
     [InlineData(0, 5.01, true)]
     [InlineData(30, 10d, true)]
-    [InlineData(30.01, 25d, false)]
+    [InlineData(30.01, 25d, true)]
+    [InlineData(37d * 200 / 220, 5d, false)]
+    [InlineData(37d * 200 / 220, 5.01, true)]
+    [InlineData(37.01 * 200 / 220, 25d, false)]
     [InlineData(0, null, false)]
     public void LowBondBurstOnlyAtMainBoundary(double bond, double? seconds, bool burst)
     {
@@ -540,7 +543,8 @@ public class ServantTests
     [Theory]
     [InlineData(0, 25, nameof(Phase.Search))]
     [InlineData(5, 25, nameof(Phase.Search))]
-    [InlineData(6, 25, nameof(Phase.High))]
+    [InlineData(6, 25, nameof(Phase.Search))]
+    [InlineData(9, 25, nameof(Phase.High))]
     [InlineData(5, 151, nameof(Phase.High))]
     [InlineData(5, 150, nameof(Phase.Probe))]
     [InlineData(5, 130, nameof(Phase.Probe))]
@@ -584,13 +588,14 @@ public class ServantTests
     }
 
     [Theory]
-    [InlineData(45)]
-    [InlineData(5)]
-    public void LateWeaponGainInterruptsHighAttackOrSearchAndUsesTheConfirmedSkill(double bond)
+    [InlineData(45, false)]
+    [InlineData(31, true)]
+    [InlineData(5, true)]
+    public void LateWeaponGainInterruptsHighAttackOrSearchAndUsesTheConfirmedSkill(double bond, bool low)
     {
         var f = new Fight();
         f.ToProbe(bond);
-        f.Until(bond > 30 ? Phase.High : Phase.Search);
+        f.Until(low ? Phase.Search : Phase.High);
         f.Frame = f.Frame with { Facing = new(0, 0) };
         f.Tick();
         f.Tick();
@@ -598,7 +603,7 @@ public class ServantTests
         f.Frame = f.Frame with { Increases = 1, Bond = bond + 25, WeaponGainAt = gain, Skill = SkillCdState.Unknown };
         Assert.Equal(Checkpoint.None, f.Tick(100));
         Assert.Equal(Phase.Skill, f.Combat.Current);
-        Assert.Equal((bond > 30 ? Button.A : Button.S, Stroke.Up), f.Sent.Last());
+        Assert.Equal((low ? Button.S : Button.A, Stroke.Up), f.Sent.Last());
         f.Tick();
         Assert.Equal((Button.Skill, Stroke.Press), f.Sent.Last());
         Assert.False(f.Combat.WeaponAvailable(gain + 13999));
@@ -771,7 +776,7 @@ public class ServantTests
     public void HighOnlyDecreaseInterruptsAndHandsOffBeforeSkill()
     {
         var f = new Fight();
-        f.ToProbe(31);
+        f.ToProbe(35);
         f.Until(Phase.High);
         f.Frame = f.Frame with { Increases = 1 };
         f.Tick();
@@ -783,22 +788,24 @@ public class ServantTests
         f.Frame = f.Frame with { Skill = SkillCdState.Unknown, Bond = null };
         f.Tick(1500);
         Assert.Equal((Button.Skill, Stroke.Press), f.Sent[^1]);
-        // check 前 31% 虽然走高契索敌分支，但低于 60% 收契阈值。
+        // check 前 35% 虽然走高契普攻分支，但低于 60% 收契阈值。
         Assert.Equal(Phase.Collect, f.Combat.Current);
         f.Tick();
         Assert.Equal((Button.Attack, Stroke.Down), f.Sent[^1]);
     }
 
     [Theory]
-    [InlineData(80)]
-    [InlineData(30)]
-    public void MissRequiresOneNormalBeforeNextProbe(double bond)
+    [InlineData(80, 0)]
+    [InlineData(37.01 * 200 / 220, 0)]
+    [InlineData(37d * 200 / 220, 3)]
+    [InlineData(30, 3)]
+    public void MissRequiresOneNormalBeforeNextProbe(double bond, int expectedDrops)
     {
         var f = new Fight();
         f.ToProbe(bond);
         f.Frame = f.Frame with { Facing = new(0, 0) };
         Assert.Equal(Checkpoint.Miss, f.Until(Phase.Main));
-        Assert.Equal(bond <= 30 ? 3 : 0, f.Sent.Count(s => s.Item1 == Button.Drop));
+        Assert.Equal(expectedDrops, f.Sent.Count(s => s.Item1 == Button.Drop));
         f.Tick(1500);
         Assert.Equal(Phase.Normal, f.Combat.Current);
         f.Until(Phase.Probe);

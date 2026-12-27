@@ -81,7 +81,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
 
     private void AfterProbeMiss(long now, ServantFrame frame)
     {
-        if (frame.Bond > 30)
+        if (!frame.IsLowBond)
             Begin(Phase.High, frame, options.Normal);
         else
         {
@@ -101,7 +101,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
 
     // 独立于原版 ArlecchinoAutoEqDecisions 的严格大于门控。只在 Main 边界使用。
     internal bool LowBondBurst(ServantFrame f) =>
-        f.Bond is <= 30 && f.Skill == SkillCdState.Cooldown &&
+        f.IsLowBond && f.Skill == SkillCdState.Cooldown &&
         f.Seconds > options.CooldownForBurst && f.Burst == BurstReadyState.Ready;
 
     private void PressSkill(long now, ServantFrame? emergency = null)
