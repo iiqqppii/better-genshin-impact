@@ -76,7 +76,7 @@ public class ServantTests
             throw new Exception($"未进入 {target}，当前 {Combat.Current}");
         }
 
-        public void OpenWithSkill()
+        public void OpenWithSkill(bool waitForSecond = true)
         {
             Tick();
             Frame = Frame with { Increases = 1 };
@@ -85,6 +85,18 @@ public class ServantTests
             Assert.Equal((Button.W, Stroke.Up), Sent.Last());
             Assert.DoesNotContain((Button.Skill, Stroke.Press), Sent);
             Tick(1500);
+            Assert.Equal((Button.Skill, Stroke.Press), Sent.Last());
+            if (waitForSecond) RepeatSkill();
+        }
+
+        public void RepeatSkill()
+        {
+            int count = Sent.Count;
+            Assert.Equal((Button.Skill, Stroke.Press), Sent.Last());
+            Tick(149);
+            Assert.Equal(count, Sent.Count);
+            Tick(1);
+            Assert.Equal(count + 1, Sent.Count);
             Assert.Equal((Button.Skill, Stroke.Press), Sent.Last());
         }
 
@@ -126,6 +138,7 @@ public class ServantTests
         f.Tick();
         Assert.Equal((Button.W, Stroke.Up), f.Sent[^2]);
         Assert.Equal((Button.Skill, Stroke.Press), f.Sent[^1]);
+        f.RepeatSkill();
         f.Tick(100);
         Assert.Equal((Button.Burst, Stroke.Press), f.Sent[^1]);
         f.Frame = f.Frame with { Red = false, Burst = BurstReadyState.Cooldown };
@@ -168,7 +181,7 @@ public class ServantTests
         f.Until(Phase.Probe);
         Assert.Contains((Button.A, Stroke.Down), f.Sent);
         Assert.Equal(charge ? 1 : 0, f.Sent.Count(k => k == (Button.Attack, Stroke.Down)));
-        Assert.Single(f.Sent.Where(k => k.Item1 == Button.Skill));
+        Assert.Equal(2, f.Sent.Count(k => k.Item1 == Button.Skill));
         Assert.False(f.Combat.Pending);
         Assert.Null(f.Combat.SkillConfirmedAt);
     }
@@ -177,7 +190,7 @@ public class ServantTests
     public void CachedSkillCooldownCannotConfirmANewPress()
     {
         var f = new Fight();
-        f.OpenWithSkill();
+        f.OpenWithSkill(waitForSecond: false);
         long pressed = f.Time;
         f.Frame = f.Frame with { Skill = SkillCdState.Cooldown, SkillsAt = pressed - 10 };
         f.Tick(100);
@@ -195,6 +208,7 @@ public class ServantTests
         var f = new Fight();
         f.Frame = f.Frame with { Red = true, Burst = BurstReadyState.Ready };
         f.Tick();
+        f.RepeatSkill();
         f.Tick(100);
         long pressed = f.Time;
         f.Frame = f.Frame with { Red = false, Burst = BurstReadyState.Cooldown, SkillsAt = pressed - 10 };
@@ -215,6 +229,7 @@ public class ServantTests
         f.Frame = f.Frame with { Skill = SkillCdState.Unknown, Bond = null };
         f.Tick(400);
         Assert.Equal((Button.Skill, Stroke.Press), f.Sent[^1]);
+        f.RepeatSkill();
         f.Tick();
         Assert.Equal((Button.Attack, Stroke.Down), f.Sent[^1]);
         f.Tick(450);
@@ -233,8 +248,9 @@ public class ServantTests
         f.Sent.Clear();
         f.Frame = f.Frame with { Red = true, Skill = SkillCdState.Unknown, Burst = BurstReadyState.Ready };
         f.Tick(400);
+        f.RepeatSkill();
         f.Tick(100);
-        Assert.Equal(new[] { (Button.Skill, Stroke.Press), (Button.Burst, Stroke.Press) }, f.Sent);
+        Assert.Equal(new[] { (Button.Skill, Stroke.Press), (Button.Skill, Stroke.Press), (Button.Burst, Stroke.Press) }, f.Sent);
     }
 
     [Fact]
@@ -284,13 +300,15 @@ public class ServantTests
     {
         var f = new Fight(chargeDelayMs: 150);
         f.Frame = f.Frame with { Bond = 35 };
-        f.OpenWithSkill();
+        f.OpenWithSkill(waitForSecond: false);
         f.Frame = f.Frame with { Skill = confirmBeforeCharge ? SkillCdState.Cooldown : SkillCdState.Unknown };
         f.Tick(100);
         Assert.Equal(confirmBeforeCharge, f.Combat.Pending);
         Assert.DoesNotContain((Button.Attack, Stroke.Down), f.Sent);
         f.Frame = f.Frame with { Bond = null };
         f.Tick(50);
+        Assert.Equal((Button.Skill, Stroke.Press), f.Sent.Last());
+        f.Tick();
         Assert.Equal((Button.Attack, Stroke.Down), f.Sent.Last());
         Assert.Equal(confirmBeforeCharge, f.Combat.Pending);
         f.Tick(450);
@@ -345,6 +363,7 @@ public class ServantTests
         f.Until(Phase.Skill);
         f.Sent.Clear();
         f.Tick();
+        f.RepeatSkill();
         f.Frame = f.Frame with { Skill = SkillCdState.Cooldown };
         f.Tick(100);
         Assert.True(f.Combat.Pending);
@@ -386,9 +405,10 @@ public class ServantTests
     {
         var f = new Fight(chargeDelayMs: 650);
         f.Frame = f.Frame with { Bond = 59 };
-        f.OpenWithSkill();
+        f.OpenWithSkill(waitForSecond: false);
         f.Frame = f.Frame with { Skill = SkillCdState.Unknown };
-        f.Tick(649);
+        f.RepeatSkill();
+        f.Tick(499);
         Assert.Equal((Button.Skill, Stroke.Press), f.Sent.Last());
         f.Tick(1);
         Assert.Equal((Button.Attack, Stroke.Down), f.Sent.Last());
@@ -407,13 +427,46 @@ public class ServantTests
         f.Frame = f.Frame with { Bond = 59, Skill = SkillCdState.Unknown };
         f.Tick(30);
         Assert.Equal(Phase.Collect, f.Combat.Current);
-        f.Tick(570);
+        f.Tick(420);
         Assert.Equal((Button.Attack, Stroke.Down), f.Sent.Last());
         Assert.DoesNotContain((Button.A, Stroke.Down), f.Sent);
     }
 
     [Fact]
-    public void EmergencyDuringChargeDelayDoesNotStartAChargeOrRepeatE()
+    public void ReturnDuringDoublePressCancelsTheOutstandingPress()
+    {
+        var f = new Fight(true);
+        f.OpenWithSkill(waitForSecond: false);
+        f.Tick(100);
+        Assert.Equal(Checkpoint.Returned, f.Combat.Returned());
+        f.Frame = f.Frame with { Skill = SkillCdState.Unknown };
+        f.Tick(50);
+        f.Tick(100);
+        Assert.Single(f.Sent.Where(s => s.Item1 == Button.Skill));
+        Assert.DoesNotContain((Button.Attack, Stroke.Down), f.Sent);
+    }
+
+    [Fact]
+    public void SecondPressPreservesTheFirstConfirmationAndDoesNotRearmTheCharge()
+    {
+        var f = new Fight(true);
+        f.OpenWithSkill(waitForSecond: false);
+        f.Frame = f.Frame with { Skill = SkillCdState.Cooldown };
+        f.Tick(100);
+        var confirmed = f.Time;
+        Assert.Equal(confirmed, f.Combat.SkillConfirmedAt);
+        f.Tick(50);
+        Assert.Equal(2, f.Sent.Count(k => k.Item1 == Button.Skill));
+        Assert.True(f.Combat.Pending);
+        f.Tick();
+        f.Frame = f.Frame with { Bond = 200, Increases = 2 };
+        f.Until(Phase.Main);
+        Assert.Equal(confirmed, f.Combat.SkillConfirmedAt);
+        Assert.False(f.Combat.Pending);
+    }
+
+    [Fact]
+    public void EmergencyDuringChargeDelayDoesNotStartAChargeOrThirdPress()
     {
         var f = new Fight(chargeDelayMs: 600);
         f.Frame = f.Frame with { Bond = 35 };
@@ -422,7 +475,7 @@ public class ServantTests
         f.Tick(250);
         Assert.Equal(Phase.ConfirmBurst, f.Combat.Current);
         Assert.Equal((Button.Burst, Stroke.Press), f.Sent.Last());
-        Assert.Single(f.Sent.Where(k => k.Item1 == Button.Skill));
+        Assert.Equal(2, f.Sent.Count(k => k.Item1 == Button.Skill));
         Assert.DoesNotContain((Button.Attack, Stroke.Down), f.Sent);
     }
 
@@ -536,8 +589,8 @@ public class ServantTests
         f.Tick(1);
         Assert.Equal(Phase.Main, f.Combat.Current);
         Assert.True(f.Combat.Pending);
-        Assert.False(f.Combat.WeaponAvailable(trigger + 13999));
-        Assert.True(f.Combat.WeaponAvailable(trigger + 14000));
+        Assert.False(f.Combat.WeaponAvailable(trigger + 14999));
+        Assert.True(f.Combat.WeaponAvailable(trigger + 15000));
     }
 
     [Theory]
@@ -583,8 +636,9 @@ public class ServantTests
         Assert.DoesNotContain((Button.S, Stroke.Down), f.Sent);
         f.Tick();
         Assert.Equal((Button.Skill, Stroke.Press), f.Sent.Last());
+        f.RepeatSkill();
         f.Tick(500);
-        Assert.Single(f.Sent.Where(k => k.Item1 == Button.Skill));
+        Assert.Equal(2, f.Sent.Count(k => k.Item1 == Button.Skill));
     }
 
     [Theory]
@@ -606,8 +660,8 @@ public class ServantTests
         Assert.Equal((low ? Button.S : Button.A, Stroke.Up), f.Sent.Last());
         f.Tick();
         Assert.Equal((Button.Skill, Stroke.Press), f.Sent.Last());
-        Assert.False(f.Combat.WeaponAvailable(gain + 13999));
-        Assert.True(f.Combat.WeaponAvailable(gain + 14000));
+        Assert.False(f.Combat.WeaponAvailable(gain + 14999));
+        Assert.True(f.Combat.WeaponAvailable(gain + 15000));
     }
 
     [Fact]
@@ -626,7 +680,7 @@ public class ServantTests
         f.Tick();
         Assert.Equal(Phase.Skill, f.Combat.Current);
         Assert.Contains((Button.S, Stroke.Up), f.Sent);
-        Assert.False(f.Combat.WeaponAvailable(gain + 13999));
+        Assert.False(f.Combat.WeaponAvailable(gain + 14999));
     }
 
     [Theory]
@@ -671,9 +725,10 @@ public class ServantTests
             Increases = 1, Bond = 75, WeaponGainAt = f.Time + 100 };
         f.Tick(100);
         Assert.Equal(Phase.Emergency, f.Combat.Current);
+        f.RepeatSkill();
         f.Tick(100);
         Assert.Equal((Button.Burst, Stroke.Press), f.Sent.Last());
-        Assert.Single(f.Sent.Where(k => k.Item1 == Button.Skill));
+        Assert.Equal(2, f.Sent.Count(k => k.Item1 == Button.Skill));
     }
 
     [Fact]
@@ -690,14 +745,15 @@ public class ServantTests
         Assert.Equal(Phase.Skill, f.Combat.Current);
         f.Tick();
         Assert.Equal(Phase.Collect, f.Combat.Current);
+        f.RepeatSkill();
         f.Tick();
         f.Frame = f.Frame with { Increases = 2, Bond = 60, WeaponGainAt = f.Time + 200, Skill = SkillCdState.Cooldown };
         f.Tick(200);
         f.Until(Phase.Main);
-        Assert.False(f.Combat.WeaponAvailable(first + 13999));
-        Assert.True(f.Combat.WeaponAvailable(first + 14000));
+        Assert.False(f.Combat.WeaponAvailable(first + 14999));
+        Assert.True(f.Combat.WeaponAvailable(first + 15000));
         f.Frame = f.Frame with { Skill = SkillCdState.Ready };
-        f.Tick((int)(first + 14000 - f.Time));
+        f.Tick((int)(first + 15000 - f.Time));
         Assert.Equal(Phase.Probe, f.Combat.Current);
     }
 
@@ -788,6 +844,7 @@ public class ServantTests
         f.Frame = f.Frame with { Skill = SkillCdState.Unknown, Bond = null };
         f.Tick(1500);
         Assert.Equal((Button.Skill, Stroke.Press), f.Sent[^1]);
+        f.RepeatSkill();
         // check 前 35% 虽然走高契普攻分支，但低于 60% 收契阈值。
         Assert.Equal(Phase.Collect, f.Combat.Current);
         f.Tick();
@@ -831,6 +888,7 @@ public class ServantTests
         f.Frame = f.Frame with { Skill = SkillCdState.Cooldown };
         f.Tick(400);
         Assert.Equal((Button.Skill, Stroke.Press), f.Sent[^1]);
+        f.RepeatSkill();
         Assert.Equal(Phase.Collect, f.Combat.Current);
         f.Tick();
         Assert.Equal((Button.Attack, Stroke.Down), f.Sent[^1]);
@@ -888,6 +946,7 @@ public class ServantTests
         var f = new Fight();
         f.Frame = f.Frame with { Red = true, Skill = SkillCdState.Cooldown, Burst = BurstReadyState.Ready };
         f.Tick();
+        f.RepeatSkill();
         f.Tick(100);
         Assert.False(f.Combat.Pending);
     }
@@ -902,7 +961,7 @@ public class ServantTests
         f.Frame = f.Frame with { Red = true, Bond = 0, Burst = BurstReadyState.Ready, Seconds = 20 };
         f.Tick();
         Assert.True(f.Combat.Pending);
-        Assert.Single(f.Sent.Where(s => s.Item1 == Button.Skill));
+        Assert.Equal(2, f.Sent.Count(s => s.Item1 == Button.Skill));
         Assert.Equal((Button.Burst, Stroke.Press), f.Sent.Last());
         f.Frame = f.Frame with { Burst = BurstReadyState.Cooldown };
         f.Tick(120);

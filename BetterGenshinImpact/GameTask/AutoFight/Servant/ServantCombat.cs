@@ -23,6 +23,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     private double _beforeAttack;
     private long _since;
     private long _lastSkill = -900;
+    private bool _repeatSkill;
     private double? _bondAtCheck;
     private long _lastBurst = -1500;
     private long? _hiddenSince;
@@ -40,7 +41,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     public Phase Current { get; private set; } = Phase.Opening;
     public bool Pending { get; private set; }
     public long? SkillConfirmedAt { get; private set; }
-    public bool WeaponAvailable(long now) => _weaponAt == null || now - _weaponAt >= 14000;
+    public bool WeaponAvailable(long now) => _weaponAt == null || now - _weaponAt >= 15000;
     public bool NeedsFacing => Current is Phase.Search or Phase.Aim or Phase.Evaluate;
     public bool FastSampling => Current is Phase.Probe or Phase.Collect or Phase.RetryCollect || _confirmSkill.HasValue;
     public bool NeedsCooldown => Current is Phase.Main or Phase.Normal or Phase.Emergency || _confirmSkill.HasValue;
@@ -64,6 +65,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         _sequence.Stop();
         _started = true;
         _confirmSkill = null;
+        _repeatSkill = false;
         _collectionStartedAt = null;
         _waitForThreshold = false;
         _bondAtCheck = null;
@@ -116,6 +118,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         _wasReady = emergency == null || emergency.Skill == SkillCdState.Ready;
         _previousCd = emergency?.Seconds;
         send(Button.Skill, Stroke.Press);
+        _repeatSkill = true;
     }
 
     private void ConfirmSkill(ServantFrame f)
@@ -226,13 +229,30 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
 
         ConfirmSkill(f);
         ObserveCollection(f);
+        bool canBurst = f.Burst == BurstReadyState.Ready && now - _lastBurst >= 1500;
+        // 两次按键共用一次 E 事件。确认和收契计时从第一次开始，补按不重置已确认的结果。
+        if (_repeatSkill)
+        {
+            if (now - _lastSkill < 150) return Checkpoint.None;
+            _repeatSkill = false;
+            // 长时间暂停或切人后不补发过期按键。
+            if (now - _lastSkill < 900)
+            {
+                send(Button.Skill, Stroke.Press);
+                if (Current == Phase.Emergency || f.Red && canBurst)
+                {
+                    Current = Phase.Emergency;
+                    _since = now;
+                }
+                return Checkpoint.None;
+            }
+        }
         if (Current == Phase.Emergency)
         {
             if (now - _since >= 100) Burst(now);
             return Checkpoint.None;
         }
 
-        bool canBurst = f.Burst == BurstReadyState.Ready && now - _lastBurst >= 1500;
         if (f.Red && canBurst)
         {
             _started = true;

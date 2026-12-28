@@ -46,20 +46,23 @@ public sealed class ServantConfigStoreTests : IDisposable
     [Fact]
     public void GlobalAndGroupFilesAreIndependentAndNeverOverrideOriginalSwitch()
     {
-        var current = new AutoFightConfig { ServantEnabled = true, ServantChargeDelay = 0.35 };
+        var current = new AutoFightConfig { ServantEnabled = true, ServantChargeDelay = 0.35, ServantSkipCheckMaxVotes = 2 };
         var snapshot = _store.Snapshot(current);
         current.ServantEnabled = false;
         current.ServantChargeDelay = 0;
+        current.ServantSkipCheckMaxVotes = 0;
         _store.Save(_root, snapshot);
         _store.Save(_root, _store.Snapshot(current), "组 A");
         var loaded = new AutoFightConfig { ArlecchinoAutoEnabled = true };
         _store.Load(_root, loaded);
         Assert.True(loaded.ServantEnabled);
         Assert.Equal(350, loaded.CreateServantOptions(Assert.Fail).ChargeDelayMs);
+        Assert.Equal(2, loaded.CreateServantOptions(Assert.Fail).SkipCheckMaxVotes);
         _store.Load(_root, loaded, "组 A");
         Assert.False(loaded.ServantEnabled);
         Assert.True(loaded.ArlecchinoAutoEnabled);
         Assert.Equal(0, loaded.CreateServantOptions(Assert.Fail).ChargeDelayMs);
+        Assert.Equal(0, loaded.CreateServantOptions(Assert.Fail).SkipCheckMaxVotes);
         Assert.Empty(Directory.GetFiles(_root, "*.tmp", SearchOption.AllDirectories));
     }
 

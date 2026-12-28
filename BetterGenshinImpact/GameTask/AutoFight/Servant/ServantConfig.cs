@@ -13,6 +13,7 @@ public partial class AutoFightConfig
     [ObservableProperty] private double _servantChargeDelay = 0.6;
     [ObservableProperty] private double _servantCooldownForBurst = 5;
     [ObservableProperty] private double _servantBeforeCheck = 0.4;
+    [ObservableProperty] private int _servantSkipCheckMaxVotes;
     [ObservableProperty] private int _servantTurnDegrees = 135;
     [ObservableProperty] private string _servantOpening = ServantScript.Opening;
     [ObservableProperty] private string _servantNormal = ServantScript.Normal;
@@ -26,5 +27,6 @@ public partial class AutoFightConfig
         Math.Clamp(ServantCooldownForBurst, 0, 30),
         (int)Math.Round(Math.Clamp(ServantBeforeCheck, 0, 10) * 1000),
         Math.Clamp(ServantTurnDegrees, 1, 180), ServantCheckActiveAvatar,
-        (int)Math.Round(Math.Clamp(ServantChargeDelay, 0, 10) * 1000));
+        (int)Math.Round(Math.Clamp(ServantChargeDelay, 0, 10) * 1000),
+        Math.Clamp(ServantSkipCheckMaxVotes, 0, 4));
 }

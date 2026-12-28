@@ -50,7 +50,7 @@
                 <ui:NumberBox Style="{StaticResource ValueBox}" Minimum="0" Maximum="10" SmallChange="0.05"
                               Value="{Binding ServantChargeDelay, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                 <ui:TextBlock VerticalAlignment="Center" TextWrapping="Wrap"
-                              Text="{i18n:T '放 E 后多久重击（秒，0 为立即重击）'}" />
+                              Text="{i18n:T '首次按 E 后多久重击（秒，间隔 0.15 秒连按两次 E 后才重击）'}" />
             </DockPanel>
             <DockPanel Margin="0,8,0,0">
                 <ui:NumberBox Style="{StaticResource ValueBox}" Minimum="0" Maximum="30" SmallChange="1"
@@ -66,6 +66,15 @@
                 <ui:NumberBox Style="{StaticResource ValueBox}" Minimum="0" Maximum="10" SmallChange="0.1"
                               Value="{Binding ServantBeforeCheck, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                 <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 检查战斗结束时按 L 前等待（秒）}" />
+            </DockPanel>
+            <DockPanel Margin="0,8,0,0">
+                <ui:NumberBox Style="{StaticResource ValueBox}" Minimum="0" Maximum="4" SmallChange="1"
+                              Value="{Binding ServantSkipCheckMaxVotes, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                <StackPanel>
+                    <ui:TextBlock TextWrapping="Wrap" Text="{i18n:T 联机结束战斗票数不超过此值时跳过 check（0～4 票）}" />
+                    <ui:TextBlock TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                  Text="{i18n:T '仅在开启结束战斗投票时生效。开局和战斗中都跳过检查及等待，普攻连续 1.5 秒无契量变化时仍检查。'}" />
+                </StackPanel>
             </DockPanel>
             <DockPanel Margin="0,8,0,0">
                 <ui:NumberBox Style="{StaticResource ValueBox}" Minimum="1" Maximum="180" SmallChange="1"

@@ -896,7 +896,7 @@ public class AutoFightTask : ISoloTask
         //旋转次数
         var rotationLimit = _taskParam.RotaryFactor == 1 ? 500 : _taskParam.FinishDetectConfig.RotationMode && _taskParam.FinishDetectConfig.RotateFindEnemyEnabled ? 50 : 6;
 
-        var (__quorumCoordinator, __onAllFightDone) = StartSharedFightEndCoordination();
+        var (__quorumCoordinator, __onAllFightDone) = StartSharedFightEndCoordination(servant);
 
         // 战斗操作
         var fightTask = Task.Run(async () =>
@@ -1112,8 +1112,11 @@ public class AutoFightTask : ISoloTask
                         // 先交接 TXT check，避免在攻击与检查之间切人或插入其他动作。
                         if (servant?.IsCheck(command) == true)
                         {
-                            if (!await servant.PrepareCheckAsync()) break;
-                            fightEndFlag = await CheckFightFinish(0, detectDelayTime, cts2.Token, combatScenes.SelectAvatar(command.Name));
+                            if (!servant.TrySkipCheck())
+                            {
+                                if (!await servant.PrepareCheckAsync()) break;
+                                fightEndFlag = await CheckFightFinish(0, detectDelayTime, cts2.Token, combatScenes.SelectAvatar(command.Name));
+                            }
                             countFight++;
                             if (fightEndFlag || FightEndTotoly) break;
                             lastFightName = command.Name;
@@ -1449,6 +1452,11 @@ public class AutoFightTask : ISoloTask
                         if (avatar != null && servant?.IsAttack(command) == true)
                         {
                             servant.Attack(command, avatar);
+                            if (servant.TeamFinished)
+                            {
+                                _sharedFightEndResolved = fightEndFlag = true;
+                                break;
+                            }
                             lastFightName = command.Name;
                             continue;
                         }
@@ -2347,7 +2355,8 @@ public class AutoFightTask : ISoloTask
 
     // === 共享战斗配额结束同步：订阅 AllFightDone + 上报参与者（subscribe-before-action）===
     // 仅当 IsEnabled（联机+连接+房主开关）时启用；否则三字段保持默认，全程零回归。
-    private (MultiplayerCoordinator? Coordinator, Action<string>? AllFightDoneHandler) StartSharedFightEndCoordination()
+    private (MultiplayerCoordinator? Coordinator, Action<string>? AllFightDoneHandler) StartSharedFightEndCoordination(
+        Servant.ServantSession? servant = null)
     {
         _quorumVoted = false;
         _sharedFightEndResolved = false;
@@ -2381,7 +2390,8 @@ public class AutoFightTask : ISoloTask
 
         coordinator.Client.AllFightDone += onAllFightDone;
         // 先订阅再上报参与者（配额分母）；与投票同源 syncKey 保证一致
-        _ = coordinator.ReportFightParticipantAsync(_currentFightSyncKey);
+        var registration = coordinator.ReportFightParticipantAsync(_currentFightSyncKey);
+        servant?.TrackVotes(coordinator, _currentFightSyncKey, registration);
         Logger.LogInformation("[联机][结束配额] 已启用，订阅 AllFightDone 并上报参与者 syncKey={Key}", _currentFightSyncKey);
         return (coordinator, onAllFightDone);
     }

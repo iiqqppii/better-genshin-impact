@@ -65,7 +65,7 @@ public class ServantRestartTests
         combat.Tick(0, start);
         Assert.Equal(Checkpoint.OpeningHit, combat.Tick(100, start with { Time = 100, Bond = 75, Decreases = 1 }));
         keys.Clear();
-        var frame = start with { Time = 800, Bond = 75, Decreases = 1, Skill = skill };
+        var frame = start with { Time = 800, Bond = 75, Decreases = 1, Skill = skill, SkillsAt = 800 };
         combat.Tick(200, null);
         combat.Tick(500, frame with { Time = 500, HudHidden = true, Bond = null });
         Assert.Empty(keys);
@@ -73,8 +73,15 @@ public class ServantRestartTests
         Assert.Equal((Button.Skill, Stroke.Press), Assert.Single(keys));
         Assert.Equal(Phase.Normal, combat.Current);
         combat.Tick(805, frame);
-        Assert.Equal((Button.Attack, Stroke.Down), keys[1]);
+        Assert.Single(keys);
+        combat.Tick(950, frame with { Time = 950 });
+        Assert.Equal((Button.Skill, Stroke.Press), keys[1]);
+        combat.Tick(955, frame with { Time = 955 });
+        Assert.Equal((Button.Attack, Stroke.Down), keys[2]);
         Assert.False(combat.Pending);
+        combat.Tick(1300, frame with { Time = 1300, SkillsAt = 1300, Skill = SkillCdState.Cooldown });
+        Assert.True(combat.Pending);
+        Assert.Equal(2, keys.Count(key => key.Item1 == Button.Skill));
     }
 
     [Fact]

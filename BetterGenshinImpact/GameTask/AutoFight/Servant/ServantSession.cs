@@ -6,6 +6,8 @@ using BetterGenshinImpact.Core.Input;
 using BetterGenshinImpact.Core.Simulator.Extensions;
 using BetterGenshinImpact.GameTask.AutoFight.Model;
 using BetterGenshinImpact.GameTask.AutoFight.Script;
+using BetterGenshinImpact.GameTask.AutoHoeing.Multiplayer;
+using BetterGenshinImpact.GameTask.AutoPathing;
 using Microsoft.Extensions.Logging;
 using static BetterGenshinImpact.GameTask.Common.TaskControl;
 
@@ -15,6 +17,8 @@ namespace BetterGenshinImpact.GameTask.AutoFight.Servant;
 internal sealed class ServantSession : IDisposable
 {
     private readonly ServantCheckGate _checksDue;
+    private readonly int _skipCheckMaxVotes;
+    private ServantVotes? _votes;
     private readonly ServantCombat _combat;
     private readonly ServantMonitor _monitor;
     private readonly long _fightDeadline;
@@ -32,6 +36,7 @@ internal sealed class ServantSession : IDisposable
     private ServantSession(ServantOptions options, Avatar avatar, CancellationToken token, int timeoutSeconds)
     {
         _checksDue = new(options.BeforeCheckMs);
+        _skipCheckMaxVotes = options.SkipCheckMaxVotes;
         // 外层只能在命令之间检查整场超时。HUD 持续不可读时也必须能退出当前命令。
         _fightDeadline = Environment.TickCount64 + timeoutSeconds * 1000L;
         _combat = new ServantCombat(options, Send);
@@ -63,6 +68,30 @@ internal sealed class ServantSession : IDisposable
 
     public bool IsAttack(CombatCommand command) => _attacks.Contains(command);
     public bool IsCheck(CombatCommand command) => _checks.Contains(command);
+
+    public void TrackVotes(MultiplayerCoordinator coordinator, string syncKey, Task registration)
+    {
+        var client = coordinator.Client;
+        _votes = new ServantVotes(
+            () => registration.IsCompletedSuccessfully && coordinator.OwnsCurrentRoom &&
+                  ReferenceEquals(coordinator, PathExecutor.CurrentMultiplayerCoordinator) &&
+                  client.IsConnected && client.IsInRoom && !client.IsReconnecting &&
+                  coordinator.EffectiveConfig.SharedFightEndQuorumEnabled,
+            () => client.QueryFightVotesAsync(syncKey, _stop.Token));
+    }
+
+    public bool TeamFinished => _votes?.Finished == true;
+
+    public bool TrySkipCheck()
+    {
+        if (_votes == null || Stopped || AutoFightTask.IsReturningToFightPoint) return false;
+        var votes = _votes.CountAt(Environment.TickCount64);
+        if (!_checksDue.TrySkip(_checkpoint, votes, _skipCheckMaxVotes)) return false;
+        _returned = false;
+        Logger.LogDebug("仆人跳过 TXT check：{Checkpoint}，结束票数 {Votes}，续接 {Phase}",
+            _checkpoint, votes, _combat.Current);
+        return true;
+    }
 
     public void InterruptForReturn()
     {
@@ -97,6 +126,8 @@ internal sealed class ServantSession : IDisposable
                     return;
                 }
                 if (now >= _fightDeadline) return;
+                _votes?.Poll(now);
+                if (TeamFinished) return;
                 if (RunnerContext.Instance.IsSuspend || IsSuspendedByNetwork)
                 {
                     lock (_input) _combat.Pause(now);
@@ -148,7 +179,7 @@ internal sealed class ServantSession : IDisposable
         _nextWarning = now + 10000;
     }
 
-    // 只在下一条 TXT check 上调用。串行等待，不向外层追加检测，也不跳过尚未完成的交接。
+    // 仅需实际检查时等待。跳过的交接不经过此处，不改变下次检查的起始时间。
     public async Task<bool> PrepareCheckAsync()
     {
         if (!_checksDue.Take()) return false;
