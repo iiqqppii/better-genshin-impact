@@ -48,6 +48,7 @@ public class ServantTests
     private sealed class Fight
     {
         public readonly List<(Button, Stroke)> Sent = [];
+        public readonly List<string> Logs = [];
         public readonly ServantCombat Combat;
         public long Time;
         public ServantFrame Frame = new(0, 80, 0, 0, false, SkillCdState.Ready, BurstReadyState.Unknown);
@@ -56,7 +57,7 @@ public class ServantTests
         {
             var options = new ServantOptions(ServantScript.Parse("w(0.1)"), ServantScript.Parse("a(0.2)"),
                 ServantScript.Parse(ServantScript.Search), openingCharge, 60, 5, 400, 135, ChargeDelayMs: chargeDelayMs);
-            Combat = new(options, (key, stroke) => Sent.Add((key, stroke)));
+            Combat = new(options, (key, stroke) => Sent.Add((key, stroke)), Logs.Add);
         }
 
         public Checkpoint Tick(int elapsed = 5)
@@ -126,6 +127,7 @@ public class ServantTests
         Assert.DoesNotContain((Button.Burst, Stroke.Press), f.Sent);
         f.Tick(400);
         Assert.Equal(burst, f.Sent.Contains((Button.Burst, Stroke.Press)));
+        Assert.Equal(burst, f.Logs.Contains("按下 Q（低契，重置 E）"));
         Assert.DoesNotContain((Button.Skill, Stroke.Press), f.Sent);
     }
 
@@ -147,6 +149,8 @@ public class ServantTests
         f.Tick(2000);
         Assert.Equal(Phase.Normal, f.Combat.Current);
         Assert.Single(f.Sent.Where(a => a.Item1 == Button.Burst));
+        Assert.Equal(new[] { "按下 E（第 1 次，红血保命）", "按下 E（第 2 次）",
+            "按下 Q（红血保命）", "已确认 Q 进入冷却" }, f.Logs);
     }
 
     [Theory]
@@ -274,6 +278,8 @@ public class ServantTests
         f.Frame = f.Frame with { Skill = SkillCdState.Cooldown };
         f.Tick();
         Assert.False(f.Combat.Pending);
+        Assert.Contains("未能确认 E 进入冷却", f.Logs);
+        Assert.DoesNotContain("已确认 E 进入冷却", f.Logs);
     }
 
     [Fact]
@@ -290,6 +296,8 @@ public class ServantTests
         Assert.Equal(Phase.Normal, f.Combat.Current);
         Assert.Equal(2, f.Sent.Count(s => s == (Button.Attack, Stroke.Down)));
         Assert.Single(f.Sent.Where(s => s == (Button.A, Stroke.Down)));
+        Assert.Equal(new[] { "按下 E（第 1 次，开场命中）", "按下 E（第 2 次）",
+            "已确认 E 进入冷却", "开始重击（收契）", "开始重击（补收契）" }, f.Logs);
         Assert.True(f.Combat.WeaponAvailable(f.Time));
     }
 
@@ -634,6 +642,7 @@ public class ServantTests
         Assert.Contains((Button.W, Stroke.Up), f.Sent);
         Assert.Contains((Button.Attack, Stroke.Up), f.Sent);
         Assert.DoesNotContain((Button.S, Stroke.Down), f.Sent);
+        Assert.Equal("开始重击（向前试探）", Assert.Single(f.Logs));
         f.Tick();
         Assert.Equal((Button.Skill, Stroke.Press), f.Sent.Last());
         f.RepeatSkill();
@@ -856,16 +865,67 @@ public class ServantTests
     [InlineData(37.01 * 200 / 220, 0)]
     [InlineData(37d * 200 / 220, 3)]
     [InlineData(30, 3)]
-    public void MissRequiresOneNormalBeforeNextProbe(double bond, int expectedDrops)
+    public void MissAlwaysChecksThenImmediatelyRetriesReadySkill(double bond, int expectedDrops)
+    {
+        var f = new Fight();
+        f.ToProbe(bond);
+        f.Frame = f.Frame with { Facing = new(0, 0) };
+        var gate = new ServantCheckGate(400);
+        gate.Request();
+        var reason = f.Until(Phase.Main);
+        Assert.Equal(Checkpoint.Miss, reason);
+        Assert.False(gate.TrySkip(reason, 0, 4));
+        Assert.True(gate.Take());
+        Assert.Equal(expectedDrops, f.Sent.Count(s => s.Item1 == Button.Drop));
+        Assert.Equal(new[] { "开始重击（向前试探）", "开始重击（向后试探）" }, f.Logs);
+        f.Tick(1500);
+        Assert.Equal(Phase.Probe, f.Combat.Current);
+        Assert.DoesNotContain((Button.Skill, Stroke.Press), f.Sent);
+    }
+
+    [Theory]
+    [InlineData(80, "高契普攻结束未减契")]
+    [InlineData(30, "低契索敌失败")]
+    public void MissDuringWeaponCooldownChecksAndRetriesWithoutAnotherCharge(double bond, string reason)
+    {
+        var f = new Fight();
+        f.Frame = f.Frame with { Bond = bond - 25 };
+        f.OpenWithSkill();
+        f.Tick();
+        f.Frame = f.Frame with { Skill = SkillCdState.Cooldown, Bond = bond, Increases = 2,
+            WeaponGainAt = f.Time + 100, Facing = new(0, 0) };
+        f.Tick(100);
+        f.Until(Phase.Main);
+        f.Frame = f.Frame with { Skill = SkillCdState.Ready };
+        f.Tick(1000);
+        var branch = bond == 80 ? Phase.High : Phase.Search;
+        Assert.Equal(branch, f.Combat.Current);
+        var source = branch;
+        Checkpoint check = Checkpoint.None;
+        for (int i = 0; i < 1000 && check == Checkpoint.None; i++)
+        {
+            source = f.Combat.Current;
+            check = f.Tick();
+        }
+        Assert.Equal(Checkpoint.Miss, check);
+        Assert.Equal(reason, ServantCheckGate.Describe(check, source));
+        f.Tick(1500);
+        Assert.Equal(branch, f.Combat.Current);
+        Assert.Single(f.Logs.Where(message => message.StartsWith("开始重击")));
+    }
+
+    [Theory]
+    [InlineData(80)]
+    [InlineData(20)]
+    public void MissUsesTheNewCooldownReadingInsteadOfAssumingEIsStillReady(double bond)
     {
         var f = new Fight();
         f.ToProbe(bond);
         f.Frame = f.Frame with { Facing = new(0, 0) };
         Assert.Equal(Checkpoint.Miss, f.Until(Phase.Main));
-        Assert.Equal(expectedDrops, f.Sent.Count(s => s.Item1 == Button.Drop));
+        f.Frame = f.Frame with { Skill = SkillCdState.Cooldown };
         f.Tick(1500);
         Assert.Equal(Phase.Normal, f.Combat.Current);
-        f.Until(Phase.Probe);
         Assert.DoesNotContain((Button.Skill, Stroke.Press), f.Sent);
     }
 
@@ -984,6 +1044,7 @@ public class ServantTests
         Assert.Equal(Phase.Probe, f.Combat.Current);
         f.Until(Phase.High);
         Assert.Equal(2, f.Sent.Count(a => a == (Button.Attack, Stroke.Down)));
+        Assert.Equal(new[] { "开始重击（向前试探）", "开始重击（向后试探）" }, f.Logs);
     }
 
     [Fact]

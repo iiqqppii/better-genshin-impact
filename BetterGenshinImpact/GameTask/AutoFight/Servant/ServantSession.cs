@@ -31,6 +31,7 @@ internal sealed class ServantSession : IDisposable
     private long _nextWarning;
     private volatile bool _returned;
     private Checkpoint _checkpoint;
+    private Phase _checkFrom;
     private bool Stopped => _stop.IsCancellationRequested || AutoFightTask.FightEndTotoly;
 
     private ServantSession(ServantOptions options, Avatar avatar, CancellationToken token, int timeoutSeconds)
@@ -39,7 +40,7 @@ internal sealed class ServantSession : IDisposable
         _skipCheckMaxVotes = options.SkipCheckMaxVotes;
         // 外层只能在命令之间检查整场超时。HUD 持续不可读时也必须能退出当前命令。
         _fightDeadline = Environment.TickCount64 + timeoutSeconds * 1000L;
-        _combat = new ServantCombat(options, Send);
+        _combat = new ServantCombat(options, Send, action => Logger.LogInformation("仆人特化 {Action}", action));
         _monitor = new ServantMonitor(avatar, options.CheckActiveAvatar) { ReadCooldown = true };
         _stop = CancellationTokenSource.CreateLinkedTokenSource(token);
     }
@@ -88,8 +89,8 @@ internal sealed class ServantSession : IDisposable
         var votes = _votes.CountAt(Environment.TickCount64);
         if (!_checksDue.TrySkip(_checkpoint, votes, _skipCheckMaxVotes)) return false;
         _returned = false;
-        Logger.LogDebug("仆人跳过 TXT check：{Checkpoint}，结束票数 {Votes}，续接 {Phase}",
-            _checkpoint, votes, _combat.Current);
+        Logger.LogInformation("仆人特化 跳过 check（{Reason}，结束票数 {Votes} ≤ {Limit}）",
+            ServantCheckGate.Describe(_checkpoint, _checkFrom), votes, _skipCheckMaxVotes);
         return true;
     }
 
@@ -152,7 +153,11 @@ internal sealed class ServantSession : IDisposable
                         Logger.LogDebug("仆人 {From} → {To}，契量 {Bond:F1}%，武器窗口可用 {Available}",
                             previous, _combat.Current, frame?.Bond, _combat.WeaponAvailable(now));
                     }
-                    if (_checkpoint != Checkpoint.None) return;
+                    if (_checkpoint != Checkpoint.None)
+                    {
+                        _checkFrom = previous;
+                        return;
+                    }
                 }
                 _stop.Token.WaitHandle.WaitOne(5);
             }
@@ -195,7 +200,7 @@ internal sealed class ServantSession : IDisposable
             {
                 _returned = false;
                 _checksDue.Started(Environment.TickCount64);
-                Logger.LogDebug("仆人 TXT check：{Checkpoint}，续接 {Phase}", _checkpoint, _combat.Current);
+                Logger.LogInformation("仆人特化 执行 check（{Reason}）", ServantCheckGate.Describe(_checkpoint, _checkFrom));
                 return true;
             }
             await Task.Delay(15, _stop.Token);

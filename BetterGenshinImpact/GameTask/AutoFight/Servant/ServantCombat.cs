@@ -12,7 +12,7 @@ internal enum Phase
 internal enum Checkpoint { None, OpeningComplete, OpeningHit, TargetFound, Miss, Quiet, Returned, BondUnavailable }
 
 /// <summary>战斗线程独占。一场一个实例，仅通过 TXT check 交接并保存续接阶段。</summary>
-internal sealed class ServantCombat(ServantOptions options, Action<Button, Stroke> send)
+internal sealed class ServantCombat(ServantOptions options, Action<Button, Stroke> send, Action<string>? log = null)
 {
     private readonly ServantSequence _sequence = new(send);
     private ServantFrame _actionStart = null!; // 进入各脚本时的不可变快照
@@ -33,7 +33,6 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     private bool _collected, _waitForThreshold;
     private bool _wasReady;
     private double? _previousCd;
-    private bool _needNormal;
     private bool _started;
     private long? _weaponAt;
     private (long Start, long End)? _probeWindow;
@@ -97,7 +96,6 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     {
         _sequence.Stop();
         Current = next;
-        if (reason == Checkpoint.Miss) _needNormal = true;
         return reason;
     }
 
@@ -119,12 +117,19 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         _previousCd = emergency?.Seconds;
         send(Button.Skill, Stroke.Press);
         _repeatSkill = true;
+        log?.Invoke(emergency != null ? "按下 E（第 1 次，红血保命）" :
+            Current == Phase.OpeningSkill ? "按下 E（第 1 次，开场命中）" : "按下 E（第 1 次，E 就绪）");
     }
 
     private void ConfirmSkill(ServantFrame f)
     {
         if (_confirmSkill is not { } pressed) return;
-        if (f.Time - pressed > 900) { _confirmSkill = null; return; }
+        if (f.Time - pressed > 900)
+        {
+            _confirmSkill = null;
+            log?.Invoke("未能确认 E 进入冷却");
+            return;
+        }
         // 契量帧比技能分类更新得快，不能用按键前缓存的冷却结果确认本次施放。
         long sampledAt = f.SkillsAt ?? f.Time;
         if (sampledAt - pressed < 60 || f.Skill != SkillCdState.Cooldown ||
@@ -132,6 +137,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
 
         _confirmSkill = null;
         SkillConfirmedAt = sampledAt;
+        log?.Invoke("已确认 E 进入冷却");
         // 冷却识别可能晚于收契结果，已收契的 E 不能重新挂起。
         Pending = !_collected;
     }
@@ -142,6 +148,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         _actionStart = f;
         _sequence.Complete(now);
         _collectionStartedAt = _sequence.AttackStartedAt;
+        log?.Invoke(Current == Phase.RetryCollect ? "开始重击（补收契）" : "开始重击（收契）");
         _bondBeforeCharge = f.Bond;
         // 低契未收成时仍保留 E，避免在同一次低契期间无限重复整套重击。
         _waitForThreshold = f.Bond < options.CollectBelow;
@@ -167,11 +174,12 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     private bool CollectionGained(ServantFrame f) =>
         _collected || f.Increases > _actionStart.Increases || f.WeaponGainAt > _collectionStartedAt;
 
-    private void Burst(long now)
+    private void Burst(long now, bool lowBond = false)
     {
         _probeWindow = null;
         _sequence.Stop();
         send(Button.Burst, Stroke.Press);
+        log?.Invoke(lowBond ? "按下 Q（低契，重置 E）" : "按下 Q（红血保命）");
         _lastBurst = now;
         _hiddenSince = null;
         Current = Phase.ConfirmBurst;
@@ -206,8 +214,13 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
                 Pending = false;
                 _confirmSkill = null;
                 Current = Phase.Recover;
+                log?.Invoke(cooldown ? "已确认 Q 进入冷却" : "检测到 Q 动画");
             }
-            else if (now - _lastBurst >= 800) Current = Phase.Main;
+            else if (now - _lastBurst >= 800)
+            {
+                Current = Phase.Main;
+                log?.Invoke("未能确认 Q 释放");
+            }
             return Checkpoint.None;
         }
         if (Current == Phase.Recover)
@@ -239,6 +252,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
             if (now - _lastSkill < 900)
             {
                 send(Button.Skill, Stroke.Press);
+                log?.Invoke("按下 E（第 2 次）");
                 if (Current == Phase.Emergency || f.Red && canBurst)
                 {
                     Current = Phase.Emergency;
@@ -271,7 +285,6 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         if (probeHit && Current != Phase.Skill)
         {
             _sequence.Stop();
-            _needNormal = false;
             Current = Phase.Skill;
             return Checkpoint.None;
         }
@@ -303,7 +316,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         {
             if (Pending && canBurst && LowBondBurst(f))
             {
-                Burst(now);
+                Burst(now, lowBond: true);
                 return Checkpoint.None;
             }
             Begin(Phase.Collect, f, ServantScript.Collect);
@@ -336,7 +349,6 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
                 return Checkpoint.BondUnavailable;
             }
             if (!_sequence.Complete(now)) return Checkpoint.None;
-            _needNormal = false;
             return Handoff(Checkpoint.BondUnavailable, Phase.Main);
         }
         _unreadableSince = null;
@@ -350,10 +362,10 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
                 break;
             case Phase.Main:
                 if (canBurst && LowBondBurst(f))
-                    Burst(now);
+                    Burst(now, lowBond: true);
                 else if (Pending && !_waitForThreshold && f.Bond < options.CollectBelow)
                     Begin(Phase.Collect, f, ServantScript.Collect);
-                else if (!_needNormal && f.Skill == SkillCdState.Ready && now - _lastSkill >= 900)
+                else if (f.Skill == SkillCdState.Ready && now - _lastSkill >= 900)
                 {
                     if (WeaponAvailable(now))
                     {
@@ -372,14 +384,18 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
                 _quietDue |= f.QuietDuring(_normalSince.Value);
                 if (_sequence.Complete(now))
                 {
-                    _needNormal = false;
                     // 续接走普攻循环入口，避免连续静止时永远没有机会检查 Q、收契和 E。
                     if (_quietDue) return Handoff(Checkpoint.Quiet, Phase.Main);
                     Current = Phase.Main;
                 }
                 break;
             case Phase.Probe:
-                if (!_sequence.Complete(now)) break;
+                // 只有脚本实际按下左键时才记录。提前命中、暂停后恢复都不会多记一次。
+                var previousPress = _sequence.AttackStartedAt;
+                bool complete = _sequence.Complete(now);
+                if (_sequence.AttackStartedAt != previousPress)
+                    log?.Invoke(previousPress == null ? "开始重击（向前试探）" : "开始重击（向后试探）");
+                if (!complete) break;
                 if (f.Increases > _actionStart.Increases)
                     Current = Phase.Skill;
                 else

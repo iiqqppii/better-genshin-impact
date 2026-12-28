@@ -48,19 +48,25 @@ public class ServantVoteTests
     [InlineData(4, 4, true)]
     [InlineData(null, 4, false)]
     [InlineData(-1, 4, false)]
-    public void OnlyRealChecksUseTheDelayAndQuietAlwaysChecks(int? count, int limit, bool skip)
+    public void OnlyEligibleChecksCanBeSkipped(int? count, int limit, bool skip)
     {
         foreach (var reason in new[] { Checkpoint.OpeningHit, Checkpoint.OpeningComplete,
-                     Checkpoint.TargetFound, Checkpoint.Miss, Checkpoint.Returned, Checkpoint.BondUnavailable })
+                     Checkpoint.TargetFound, Checkpoint.Returned, Checkpoint.BondUnavailable })
         {
             var gate = new ServantCheckGate(400);
             gate.Started(100);
             gate.Request();
             Assert.Equal(skip, gate.TrySkip(reason, count, limit));
             Assert.Equal(!skip, gate.Take());
+        }
+        foreach (var reason in new[] { Checkpoint.Miss, Checkpoint.Quiet })
+        {
+            var gate = new ServantCheckGate(400);
+            gate.Started(100);
             gate.Request();
-            Assert.False(gate.TrySkip(Checkpoint.Quiet, count, limit));
+            Assert.False(gate.TrySkip(reason, count, limit));
             Assert.True(gate.Take());
+            Assert.False(gate.Take());
             Assert.Equal(1600, gate.Earliest(500));
             Assert.Equal(2400, gate.Earliest(2000));
         }
