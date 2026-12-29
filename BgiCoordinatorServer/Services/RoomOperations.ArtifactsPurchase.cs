@@ -270,7 +270,7 @@ public sealed partial class RoomOperations
             if (!registration.Uids.Contains(uid, StringComparer.Ordinal) || _controlRoomAuth.IsBlocked(uid))
                 return new(false, null, null, [], [], Registration: new(false, BlockedReason: "当前执行端已无房间权限"),
                     Persisted: false, RecoveryVersion: 1);
-            if (registration.RoomType is ControlRoomType.Hoeing or ControlRoomType.Pot) return Ordinary(true);
+            if (registration.RoomType is ControlRoomType.Hoeing or ControlRoomType.Pot or ControlRoomType.ChuanSan) return Ordinary(true);
             if (players.Count(p => p.Online && p.PlayerUid == uid) > 1
                 || registration.Settings != null && (request.Settings != null || request.BindingKnown && !request.Binding)
                     && GetPurchaseRuntime(group, readOnly: true) is { } existing
@@ -771,7 +771,10 @@ public sealed partial class RoomOperations
                     if (runtime.Instructions.TryGetValue(member, out var pending))
                         pending.RemoveAll(i => i.Kind is "WaitingTask" or "StartRound");
                     AddPurchaseInstruction(runtime, member, "StartRound", action.RoundId,
-                        new(action.RoundId, member, action.MainUid, names, shortRoutes && member == action.MainUid),
+                        new(action.RoundId, member, action.MainUid, names, shortRoutes && member == action.MainUid)
+                        {
+                            ExecutionRegistration = _controlRoomAuth.FreezeExecutionRules(group[5..], "purchase", true)?.Registration
+                        },
                         manual: manual && member == action.MainUid, requestedAtUtc: _roomManager.ControlUtcNow);
                 }
             }

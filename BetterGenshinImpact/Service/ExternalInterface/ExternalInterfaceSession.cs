@@ -43,12 +43,17 @@ internal sealed class ExternalInterfaceSession
     /// <summary>本会话所属的命名管道连接（事件推送写目标）。</summary>
     public InstanceConnection Connection => _connection;
 
-    private ExternalInterfaceSession(InstanceConnection connection)
+    private readonly IReadOnlyList<Core.Script.Group.ScriptGroup>? _isolatedGroups;
+
+    internal ExternalInterfaceSession(InstanceConnection connection, IReadOnlyList<Core.Script.Group.ScriptGroup>? isolatedGroups = null)
     {
         _connection = connection;
+        _isolatedGroups = isolatedGroups;
         try
         {
-            _logger = App.GetService<ILogger<ExternalInterfaceSession>>() ?? (Microsoft.Extensions.Logging.ILogger)NullLogger.Instance;
+            _logger = System.Windows.Application.Current is App
+                ? App.GetService<ILogger<ExternalInterfaceSession>>() ?? (Microsoft.Extensions.Logging.ILogger)NullLogger.Instance
+                : NullLogger.Instance;
         }
         catch
         {
@@ -75,10 +80,28 @@ internal sealed class ExternalInterfaceSession
                     if (!_helloCompleted)
                         return InstanceIpcEnvelope.Failure(request, "room_action_handshake_required", "房间信号需要先在本连接完成 ext.hello");
                     return HandleRoomAction(request, SessionId, cancellationToken);
+                case ExternalInterfaceOperations.RoomSettingsWrite:
+                    if (!RoomExecutionSettings.WritesEnabled)
+                        return InstanceIpcEnvelope.Failure(request, "room_settings_rejected", "房间设置写入已停用");
+                    if (!_helloCompleted || !RoomActionMailbox.IsPeerCurrent(SessionId))
+                        return InstanceIpcEnvelope.Failure(request, "room_settings_peer_required", "请先连接当前执行端的 BGI");
+                    break;
+                case ExternalInterfaceOperations.RoomSettingsRead:
+                    if (!RoomExecutionSettings.OverridesEnabled)
+                        return InstanceIpcEnvelope.Failure(request, "unsupported_operation", "已切回原配置入口");
+                    if (!_helloCompleted || !RoomActionMailbox.IsPeerCurrent(SessionId))
+                        return InstanceIpcEnvelope.Failure(request, "room_settings_peer_required", "请先连接当前执行端的 BGI");
+                    var settings = await RoomExecutionSettings.ReadAsync(request, cancellationToken).ConfigureAwait(false);
+                    return RoomActionMailbox.IsPeerCurrent(SessionId) ? settings
+                        : InstanceIpcEnvelope.Failure(request, "room_settings_peer_changed", "执行端连接已变化，请重新读取");
                 case ExternalInterfaceOperations.HolderActionExchange:
                     if (!_helloCompleted || !RoomActionMailbox.IsPeerCurrent(SessionId))
                         return InstanceIpcEnvelope.Failure(request, "holder_action_peer_required", "仅当前本机助手连接可接收小号管理请求");
                     return HolderActionMailbox.Exchange(request, SessionId, cancellationToken);
+                case ChuanSanAccountIpc.Operation:
+                    if (!_helloCompleted || !RoomActionMailbox.IsPeerCurrent(SessionId))
+                        return InstanceIpcEnvelope.Failure(request, "handshake_required", "请先连接当前执行端的 BGI");
+                    return ChuanSanAccountIpc.Exchange(request);
                 case PotRoomIpc.StartOperation:
                 case PotRoomIpc.ExchangeOperation:
                 case PotRoomIpc.SoloOperation:
@@ -209,6 +232,9 @@ internal sealed class ExternalInterfaceSession
         InstanceIpcEnvelope request,
         CancellationToken cancellationToken)
     {
+        if (request.Operation == ExternalInterfaceOperations.RoomSettingsWrite)
+            return await RoomExecutionSettings.WriteAsync(request, () => RoomExecutionSettings.WritesEnabled && RoomActionMailbox.IsPeerCurrent(SessionId),
+                _isolatedGroups).ConfigureAwait(false);
         if (ExternalInterfaceQueryPlane.TryDispatch(
                 handler,
                 _connection,

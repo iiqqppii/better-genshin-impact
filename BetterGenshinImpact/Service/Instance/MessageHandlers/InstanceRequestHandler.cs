@@ -805,6 +805,9 @@ internal sealed class InstanceRequestHandler
     {
         var data = request.Data;
         var flag = data?["coordinatedHoeing"];
+        if (data?["executionRulesJson"] is { } rules && (flag?.ToString() != "v1" || rules.Type != JTokenType.String
+            || !RoomExecutionSettings.TryReadRules(rules.ToString(), "hoeing", out _)))
+            return InstanceIpcEnvelope.Failure(request, "invalid_request", "本轮房间设置或批次身份无效");
         if (flag is null or { Type: JTokenType.Null })
             return data?.Property("hoeingBatchId") != null || data?.Property("hoeingParticipantUids") != null
                 ? InstanceIpcEnvelope.Failure(request, "invalid_request", "协调批次身份必须与 coordinatedHoeing=v1 一起提供") : null;
@@ -1112,7 +1115,10 @@ internal sealed class InstanceRequestHandler
             {
                 if (observe != null) observe(handle, evidence);
                 else if (BgiTaskCoordinator.IsCreated) BgiTaskCoordinator.Instance.RecordHoeingEvidence(handle, evidence);
-            } : null);
+            } : null)
+        {
+            RoomRules = RoomExecutionSettings.ReadRules(request?.Data?["executionRulesJson"]?.ToString(), "hoeing")
+        };
 
     // This configuration read happens before ExecutionScope.Start. A rejection here has
     // exact never-started proof for this job; an untyped failure would leave its exit unconfirmed.
@@ -1618,7 +1624,8 @@ internal sealed class InstanceRequestHandler
             var hotkeys = new List<object>();
             try
             {
-                var hotkeyVm = App.ServiceProvider.GetService<BetterGenshinImpact.ViewModel.Pages.HotKeyPageViewModel>();
+                var hotkeyVm = System.Windows.Application.Current is App
+                    ? App.ServiceProvider.GetService<BetterGenshinImpact.ViewModel.Pages.HotKeyPageViewModel>() : null;
                 if (hotkeyVm != null)
                 {
                     var stack = new Stack<BetterGenshinImpact.Model.HotKeySettingModel>();

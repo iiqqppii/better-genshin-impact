@@ -226,7 +226,7 @@ public partial class PathExecutor
             !ContinuousTravelDecisions.PlainPath(waypoint) || !SamePositionSpace(waypoint, track) || !SamePositionSpace(waypoint, movementTarget)) return false;
         var previous = PreviousMovementWaypoint();
         // 绝大多数帧离节点还远，无须额外检查角色图标、运动状态或按键。
-        if (!ContinuousTravelDecisions.Reached(waypoint, previous, position, lastFresh, ContinuousTravelDecisions.MaxArrivalRadius) ||
+        if (!ContinuousTravelDecisions.Reached(waypoint, previous, position, lastFresh, ContinuousTravelDecisions.MaxArrivalRadius(PartyConfig)) ||
             !ForwardKeyDown() || !ContinuousForwardFrameSafe(frame)) return false;
         if (ContinuousTravelDecisions.PlainOrientation(track) &&
             !ContinuousTravelDecisions.OrientationCompatible(position, track, movementTarget)) return false;
@@ -237,7 +237,7 @@ public partial class PathExecutor
         sprinting |= InputHub.Foreground.IsKeyDown(GIActions.SprintMouse.ToActionKey().ToVK());
         bool compatibleSkill = TeapotRelayDecisions.GroundTravel(waypoint.MoveMode) && TeapotRelayDecisions.GroundTravel(movementTarget.MoveMode);
         // walk 不主动放 E/冲刺，也不能强行把路线作者的慢行要求改成高速疾冲。
-        // 降速第一帧已经不享受10的半径，但疾冲尚未确认结束时仍不能直接跨入慢行路段。
+        // 降速第一帧已经不使用瓦雷莎配置的技能半径，但疾冲尚未确认结束时仍不能直接跨入慢行路段。
         bool varesaMayStillTravel = relay?.LastActive == "瓦雷莎" && relay.Record("瓦雷莎").Varesa.DashConfirmed ||
             point.LegacyVaresa.DashConfirmed || point.LegacyVaresa.AwaitingStart(Environment.TickCount64);
         if (!compatibleSkill && (observedSkill != null || varesaMayStillTravel || point.RelayStartupActionOwned)) return false;
@@ -249,7 +249,7 @@ public partial class PathExecutor
         if (point.LegacyVaresaStartupOwned && !transferStartup) return false; // 无法继承本次长 E 证据，就真实松 W，不盲目保留疾冲。
         // 只允许可迁移启动动作跨点；旧玛薇卡跳飞/移动脉冲须收回，不把旧路点的决策带入新路点。
         if (point.HurryInputBusy && !transferStartup && (!point.RelayManaged && !point.StallManaged || !compatibleSkill)) return false;
-        arrivalRadius = ContinuousTravelDecisions.ArrivalRadius(skill, sprinting, previous, waypoint, movementTarget, angle);
+        arrivalRadius = ContinuousTravelDecisions.ArrivalRadius(PartyConfig, skill, sprinting, previous, waypoint, movementTarget, angle);
         if (!ContinuousTravelDecisions.Reached(waypoint, previous, position, lastFresh, arrivalRadius.Value)) return false;
 
         // 即使首次施放的充能消耗尚未刷新，只要身份、W 和技能路段仍连续，就保留这份待确认记录。
@@ -320,7 +320,7 @@ public partial class PathExecutor
         WaypointForTrack waypoint, Waypoint? next, double? nextDistance, double distance, string originalMove, long frameTick)
     {
         if (ContinuousTeapot && point.StallManaged && avatar.Name == "玛薇卡" && next?.MoveMode == MoveModeEnum.Walk.Code &&
-            distance <= Math.Min(Math.Max(6, PartyConfig.GetTeapotDistance(avatar.Name)), 40) && avatar.IsActive(frame))
+            distance <= TeapotRelayDecisions.ApproachDistance(PartyConfig.TravelMode, avatar.Name) && avatar.IsActive(frame))
         {
             if (point.HurryInputBusy)
             {
@@ -329,10 +329,16 @@ public partial class PathExecutor
                 return true;
             }
             if (!point.SoloAction.IsCompletedSuccessfully || !point.MovementAction.IsCompletedSuccessfully) return false;
-            if (IsMavuikaOnMotorcycleByTemplate(frame))
+            if (_teapotSoloMavuikaRide.AwaitingBoardConfirmation(Environment.TickCount64))
+            {
+                point.SuppressOrdinarySprint();
+                return true; // 先等上车确认，不在过渡 CD 中按 E 退出。
+            }
+            if (ReadTeapotMavuikaIcon(frame) == TeapotMavuikaIcon.Riding)
             {
                 if ((DateTime.UtcNow - point.LastElementalSkillTime).TotalMilliseconds >= 500)
                 {
+                    Logger.LogInformation("自动赶路：玛薇卡 后续步行路段，剩余距离 {Distance:F1}，主动按 E 退出赶路", distance);
                     InputHub.Foreground.SimulateAction(GIActions.ElementalSkill);
                     point.LastElementalSkillTime = DateTime.UtcNow;
                 }
@@ -345,7 +351,7 @@ public partial class PathExecutor
             point.MovementAction.IsCompletedSuccessfully && avatar.IsActive(frame) && IsTeapotTravelActiveByFrame(avatar, frame))
         {
             if (TeapotRelayDecisions.Approaching(PartyConfig.TravelMode, waypoint, next, nextDistance, distance,
-                    PartyConfig.GetTeapotDistance(avatar.Name), RelayTurnTooSharp(waypoint, next, avatar.Name)))
+                    avatar.Name, PartyConfig.GetTeapotDistance(avatar.Name), RelayTurnTooSharp(waypoint, next, avatar.Name)))
             {
                 // 已确认滑轮态，真实精确靠近或步行需求优先退出，不重复 OCR/长等待。
                 if (point.TrackingLogo) InputHub.Foreground.SimulateAction(GIActions.ElementalSkill);
@@ -369,7 +375,7 @@ public partial class PathExecutor
         if (avatar.Name != "瓦雷莎" || PartyConfig.UseNewHurrySystem || !point.StallManaged ||
             !point.SoloAction.IsCompletedSuccessfully || !point.MovementAction.IsCompletedSuccessfully) return false;
         bool approaching = TeapotRelayDecisions.Approaching(PartyConfig.TravelMode, waypoint, next, nextDistance, distance,
-            PartyConfig.GetTeapotDistance(avatar.Name), RelayTurnTooSharp(waypoint, next, avatar.Name));
+            avatar.Name, PartyConfig.GetTeapotDistance(avatar.Name), RelayTurnTooSharp(waypoint, next, avatar.Name));
         void RestoreNormalMovement()
         {
             waypoint.MoveMode = originalMove;

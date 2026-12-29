@@ -53,7 +53,9 @@ public partial class AutoHoeingTask : ISoloTask
     /// <summary>
     /// 配置组传入的地图追踪配置（含队伍、战斗策略等），为null时使用默认配置
     /// </summary>
-    private readonly PathingPartyConfig? _partyConfig;
+    private PathingPartyConfig? _partyConfig;
+    private Mistletoe.Shared.RoomExecutionRules? _roomRules;
+    internal string? RoomTaskIdentity { get; set; }
 
     /// <summary>
     /// 配置组传入的独立任务配置覆盖，为null时使用全局AutoHoeingConfig
@@ -159,11 +161,6 @@ public partial class AutoHoeingTask : ISoloTask
     // 语义等同单世界（无防线 B 完工单置位点），守护块据此保留防线 A（hoeing-multiplayer-coordinated-abort-restart）。
     private volatile bool _multiWorldRoundLoopEngaged;
 
-    // hoeing-multiplayer-sync-execution-params §C2 通道 C：成员回填时暂存被覆盖的全局
-    // PickDropsAfterFightSeconds 原值，finally（§C4）恢复，保证单机 ScanPickTask 零感知。
-    // 用 ??= 只在首次回填记录，多世界多次回填不覆盖真正原值。
-    private int? _savedGlobalPickDropsAfterFightSeconds;
-    
     private bool _teamAlreadySwitched = false;
     private bool _worldPermissionSet = false;
     // 开锄前换武器仅首轮执行一次的标志（hoeing-multiplayer-preswitch-weapon）。
@@ -570,6 +567,12 @@ public partial class AutoHoeingTask : ISoloTask
         }
     }
 
+    private static PathingPartyConfig CloneRoomParty(PathingPartyConfig party)
+    {
+        var json = JsonSerializer.Serialize(party, Service.ConfigService.JsonOptions);
+        return JsonSerializer.Deserialize<PathingPartyConfig>(json, Service.ConfigService.JsonOptions)!.CloneForSoloTask();
+    }
+
     private async Task StartCore(CancellationToken ct,
         BetterGenshinImpact.Service.Execution.CoordinatedHoeingScope.NativeAttempt? attempt)
     {
@@ -654,6 +657,34 @@ public partial class AutoHoeingTask : ISoloTask
                 _config.ExpectedPlayerCount = participants.Count;
         }
 
+        var rules = _pot == null ? CoordinatedHoeingScope.Current?.RoomRules
+            : Service.ExternalInterface.RoomExecutionSettings.ReadRules(_pot.Round.ExecutionRulesJson, _pot.Plan == null ? "pot" : "chuansan");
+        _roomRules = rules is { Values.Count: > 0 } && _config.MultiplayerEnabled ? rules : null;
+        // 成员接收房主参数时也会写入嵌套战斗对象，不能共用原配置组的引用。
+        if (_config.MultiplayerEnabled && _partyConfig != null) _partyConfig = CloneRoomParty(_partyConfig);
+        if (rules != null && (_config.MultiplayerEnabled || _pot?.IsSolo == true))
+        {
+            if (ReferenceEquals(_config, TaskContext.Instance().Config.AutoHoeingConfig))
+                _config = JsonSerializer.Deserialize<AutoHoeingConfig>(JsonSerializer.Serialize(_config))!;
+            if (_pot?.Plan != null && _partyConfig == null) _partyConfig = PathingPartyConfig.BuildDefault().CloneForSoloTask();
+            var member = _pot?.Round.ExecutionEnvironmentUid ?? _config.PlayerUid;
+            if (_pot?.IsStandby != true && (_pot != null && !_pot.IsMain || !string.IsNullOrEmpty(_groupName) && RoomTaskIdentity != null) && !string.IsNullOrWhiteSpace(member))
+            {
+                var personal = Service.ExternalInterface.RoomExecutionSettings.ReadPersonal(Global.UserRoot, rules.Registration,
+                    member, rules.RoomType, _groupName, RoomTaskIdentity);
+                if (personal.Values.Count > 0)
+                {
+                    _partyConfig ??= PathingPartyConfig.BuildDefault().CloneForSoloTask();
+                    if (!_config.MultiplayerEnabled) _partyConfig = CloneRoomParty(_partyConfig);
+                    Service.ExternalInterface.RoomExecutionSettings.ApplyPersonal(personal, _config, _partyConfig);
+                }
+            }
+        }
+        if (_roomRules != null)
+        {
+            Service.ExternalInterface.RoomExecutionSettings.ApplyRules(_roomRules, _config, _partyConfig);
+            _logger.LogInformation("[联机] 已采用本轮房间设置版本 {Revision}", _roomRules.Revision);
+        }
         if (_pot != null)
         {
             _config.HoeingGuardMode = false;
@@ -687,6 +718,23 @@ public partial class AutoHoeingTask : ISoloTask
 
         // 查询当前任务直接读取这份实际配置；配置引用跟随本次执行，包含收尾阶段。
         using var currentHoeing = BetterGenshinImpact.Service.Execution.ExecutionScope.Current?.UseHoeingConfig(_config);
+        if (rules != null)
+        {
+            var batch = CoordinatedHoeingScope.Current?.BatchId ?? _pot?.Round.RoundId;
+            var participants = CoordinatedHoeingScope.Current?.ExpectedParticipantUids?.ToArray() ?? _pot?.Round.MemberNames.Keys.ToArray() ?? [];
+            ExecutionScope.Current?.SetRoomSettingsView(() => new Dictionary<string, string>
+            {
+                ["registration"] = rules.Registration, ["uid"] = _pot?.Round.ExecutionEnvironmentUid ?? _config.PlayerUid, ["group"] = _groupName ?? "",
+                ["本轮版本"] = rules.Revision, ["批次"] = batch ?? "待确认", ["实际参与者"] = string.Join("、", participants),
+                ["预期人数"] = _config.ExpectedPlayerCount.ToString(), ["线路包"] = _routePackageId, ["本地线路回退"] = _roomUsesLocalRoutes ? "是" : "否",
+                ["当前线路"] = _config.SelectedBuiltinRoute, ["集合点距离"] = _config.SyncPointMinDistance.ToString(),
+                ["联机战斗超时（秒）"] = _config.FightTimeoutSeconds.ToString(), ["万叶精接近步数"] = _config.KazuhaSecondApproachMaxSteps.ToString(),
+                ["回血时机"] = (_partyConfig?.RecoverTiming ?? TaskContext.Instance().Config.PathingConditionConfig.RecoverTiming) switch
+                {
+                    RecoverTiming.OnlyTeleport => "仅传送点", RecoverTiming.Never => "不回复", _ => "任何路径点"
+                }
+            });
+        }
         try
         {
             // 清空联机锄地队伍识别稳定性缓冲（每次任务启动重置一次）
@@ -736,13 +784,6 @@ public partial class AutoHoeingTask : ISoloTask
             // 清除全局联机锄地进度信号
             AutoHoeingProgress.Clear();
 
-            // 通道 C 恢复（hoeing-multiplayer-sync-execution-params §C4）：还原成员回填时覆盖的
-            // 全局 PickDropsAfterFightSeconds，保证单机 ScanPickTask 后续读到原值。无条件恢复（HasValue 守护）。
-            if (_savedGlobalPickDropsAfterFightSeconds.HasValue)
-            {
-                TaskContext.Instance().Config.AutoFightConfig.PickDropsAfterFightSeconds = _savedGlobalPickDropsAfterFightSeconds.Value;
-                _savedGlobalPickDropsAfterFightSeconds = null;
-            }
             // 清除联机战斗超时覆盖值
             PathingConditionConfig.MultiplayerFightTimeoutOverride = null;
             // multiplayer-hoeing-selectable-fight-strategy §C5: 复位战斗策略开关静态信号为默认 true（保持现有固定行为）
@@ -911,7 +952,9 @@ public partial class AutoHoeingTask : ISoloTask
         if (_pot != null)
         {
             ct.ThrowIfCancellationRequested();
-            if (executionFailure != null || _pot.Report.Result is not ("completed" or "empty"))
+            if (_pot.Plan is { StopOnAllExp: true } && _expCapStopTriggered && _pot.Report.Stage == "running")
+                _pot.CompleteChuanSan(expCap: true);
+            if (executionFailure != null || !_pot.Successful)
             {
                 _pot.Fail(executionFailure?.Message ?? _stopReason ?? "未确认本轮全部线路完成");
                 throw new HoeingStartupException("罐子收尾", _pot.Report.Reason!, executionFailure);
@@ -1054,8 +1097,11 @@ public partial class AutoHoeingTask : ISoloTask
         await client.VerifyHoeingStartupAsync(scope.BatchId, scope.ExpectedParticipantUids, ct);
     }
 
-    private static void RequireMatchingRoomBatch(RoomConfig room)
+    internal void RequireMatchingRoomBatch(RoomConfig room)
     {
+        if (_roomRules?.Revision != room.RoomSettingsRevision || _roomRules?.Values.ContainsKey("recoverTiming") == true
+            && room.RoomRecoverTiming != (int?)_partyConfig?.RecoverTiming)
+            throw new HoeingStartupException("房间设置", "本轮房主设置版本或回血规则与派工不符");
         var scope = BetterGenshinImpact.Service.Execution.CoordinatedHoeingScope.Current;
         if (scope == null) return;
         HoeingStartupBoundary.RequireParticipants(scope.BatchId, scope.ExpectedParticipantUids,
@@ -1068,7 +1114,7 @@ public partial class AutoHoeingTask : ISoloTask
         _multiplayerPartyReady = false;
         try
         {
-            var client = new CoordinatorClient();
+            var client = new CoordinatorClient { SyncWaitRules = _roomRules };
             // 从创建起由 Start.finally 持有清理责任，查房/连接期间取消也必须释放心跳和连接。
             _coordinatorClientRef = client;
             // 隐藏服务器地址前半部分
@@ -1316,25 +1362,13 @@ public partial class AutoHoeingTask : ISoloTask
                     AutoUpdateRoutes = CanAutoUpdateRoutes,
                     RoutePackageId = _routePackageId,
                     UseLocalRouteFallback = _roomUsesLocalRoutes,
-                    // === 执行期参数房主同步（hoeing-multiplayer-sync-execution-params spec §C1）===
-                    // 上传源统一取房主当前配置组 _partyConfig（房主锄地实际生效实例，OQ-1）；
-                    // _partyConfig 为 null 时退回全局 AutoFightConfig（AutoFight 类）或字段默认。
                     PartyTimeoutAction = _config.PartyTimeoutAction,
-                    PickDropsAfterFightEnabled = _partyConfig?.AutoFightConfig?.PickDropsAfterFightEnabled
-                        ?? TaskContext.Instance().Config.AutoFightConfig.PickDropsAfterFightEnabled,
-                    PickDropsAfterFightSeconds = SyncExecParamsDecisions.ClampSeconds(
-                        _partyConfig?.AutoFightConfig?.PickDropsAfterFightSeconds
-                        ?? TaskContext.Instance().Config.AutoFightConfig.PickDropsAfterFightSeconds),
-                    QuicklySkip = _partyConfig?.QuicklySkip ?? false,
-                    CombatScriptEndDelayMs = SyncExecParamsDecisions.ClampDelayMs(
-                        _partyConfig?.CombatScriptEndDelayMs ?? 900),
-                    OnlyInTeleportRecover = _partyConfig?.OnlyInTeleportRecover ?? false,
-                    SwimmingEnabled = _partyConfig?.AutoFightConfig?.SwimmingEnabled
-                        ?? TaskContext.Instance().Config.AutoFightConfig.SwimmingEnabled,
+                    RoomSettingsRevision = _roomRules?.Revision,
                     // === 房间白名单上传（spec: sync-roomwhitelist-to-roomconfig）===
                     RoomWhitelist = _config.RoomWhitelist ?? "",
                 };
                 
+                FillHostExecutionValues(roomConfig, _partyConfig, TaskContext.Instance().Config);
                 // 房主上传配置，带重试机制（最多3次）
                 bool uploadSuccess = false;
                 for (int retry = 1; retry <= 3; retry++)
@@ -1369,9 +1403,9 @@ public partial class AutoHoeingTask : ISoloTask
                 }
                 
                 // 多世界模式：保存第一任房主的配置
-                if (_config.MultiWorldEnabled && uploadSuccess)
+                if (FirstWorldSnapshot(_config.MultiWorldEnabled, roomConfig) is { } confirmedHost)
                 {
-                    _firstHostConfig = roomConfig;
+                    _firstHostConfig = confirmedHost;
                     _logger.LogInformation("[联机] 多世界模式：已锁定第一任房主配置");
                 }
             }
@@ -1581,8 +1615,15 @@ public partial class AutoHoeingTask : ISoloTask
 
             // 自动组队：游戏内加入/等待
             _worldStateMonitor.IsPartyPhase = true;
-            if (_pot == null && (!client.NegotiatesPlayerStandby || !isHost || _config.MultiWorldEnabled)
+            if (_pot?.Plan != null)
+            {
+                if (!client.SupportsWorldPlan) throw new HoeingStartupException("传三组队", "协调服务器不支持多世界计划");
+                _pot.Party = _potWindow;
+            }
+            if ((_pot == null || _pot.Plan != null) && (!client.NegotiatesPlayerStandby || !isHost || _config.MultiWorldEnabled)
                 && await TryPrepareWorldStartAsync(client, isHost)) return;
+            if (_pot?.Plan != null && _worldStartPlan == null)
+                throw new HoeingStartupException("传三组队", "未确认本组世界计划，不能按普通锄地启动");
             await RequireWorldPlanTargetAsync(client, _ct);
             var autoParty = new AutoPartyTask { RequireVerifiedApplicant = _pot != null };
             if (isHost)
@@ -1813,9 +1854,9 @@ public partial class AutoHoeingTask : ISoloTask
                         if (client.NegotiatesPlayerStandby) RequireHostWorldModeAllowed();
 
                         // 多世界模式：保存第一任房主的配置
-                        if (_config.MultiWorldEnabled)
+                        if (FirstWorldSnapshot(_config.MultiWorldEnabled, hostConfig) is { } confirmedMember)
                         {
-                            _firstHostConfig = hostConfig;
+                            _firstHostConfig = confirmedMember;
                             _logger.LogInformation("[联机] 多世界模式：已保存第一任房主配置");
                         }
 
@@ -1827,9 +1868,8 @@ public partial class AutoHoeingTask : ISoloTask
                     else
                     {
                         // 多世界模式下配置同步失败是严重错误，必须终止
-                        if (_config.MultiWorldEnabled || BetterGenshinImpact.Service.Execution.CoordinatedHoeingScope.IsActive)
+                        if (MissingRequiredHostConfig(_config.MultiWorldEnabled, CoordinatedHoeingScope.IsActive, hostConfig, _logger))
                         {
-                            _logger.LogError("[联机] 成员连续 3 次未取得房主配置，无法确认本轮使用的设置，结束组队准备");
                             _worldStateMonitor.IsPartyPhase = false;
                             MarkPartyFailed("无法获取房主配置");
                             return;
@@ -2221,7 +2261,7 @@ public partial class AutoHoeingTask : ISoloTask
         // 无论单机/联机、房主/成员，新账户名一经运行即在 records 目录生成 {账户名}.json，
         // 不再依赖"某条路线成功跑完才写盘"（联机被踢/中断时那条路径不会触发）。
         _cdManager.Load(_dataDir, accountName);
-        if (_pot?.IsHost == true)
+        if (_pot?.IsHost == true && _pot.Plan == null)
         {
             if (!_cdManager.LoadSucceeded) throw new HoeingStartupException("罐子线路", "本机房主 CD 无法读取");
             var preview = LoadRoutesBasedOnConfig();
@@ -2289,6 +2329,7 @@ public partial class AutoHoeingTask : ISoloTask
 
             if (_worldPlanNoWorkConfirmed)
             {
+                if (_pot?.Plan != null) _pot.Finish("noRoutes", "本组所有指定世界都没有可执行的传奇线路");
                 _mainExecutionReturned = true;
                 return;
             }
@@ -2324,6 +2365,7 @@ public partial class AutoHoeingTask : ISoloTask
                 // 在进入多世界循环前先加载 CD 记录（单世界路径在下面加载，多世界需要在这里加载）
                 _cdManager.Load(_dataDir, accountName);
                 await RunMultiWorldAsync(accountName);
+                if (_pot?.Plan != null && _completedNormally && !_expCapStopTriggered) _pot.CompleteChuanSan(expCap: false);
                 // 主执行已返回：此后进入收尾期，被动中止信号（Offline/RoomClosed/协同中止广播）不再强制重开
                 // （hoeing-multiplayer-coordinated-abort-restart，见 MarkCoordinatedRestartRequired 门控）。
                 _mainExecutionReturned = true;
@@ -2546,6 +2588,7 @@ public partial class AutoHoeingTask : ISoloTask
 
             if (round > 0 || switchBeforeFirstRound)
             {
+                if (_pot?.Plan != null) await RequirePotWorldAsync(solo: true, _ct);
                 // 注意：第 1 轮结束后房主和成员都已通过 LeaveCurrentWorldAsync 主动回到自己世界，
                 // 因此本轮开始时 IsInMultiGame 必然为 false，不能在此处用"是否在联机世界"做兜底检测。
                 // 成员被踢/掉线的异常场景由 WorldStateMonitor.OnDroppedFromRoom 和 RoomClosed 事件兜底。
@@ -2617,15 +2660,22 @@ public partial class AutoHoeingTask : ISoloTask
                 _multiplayerCoordinator.PositionRendezvousRound = round > 0 || switchBeforeFirstRound ? round + 1 : 0;
             if (_hostWorldRoom) await RunHostWorldAsync(accountName, groupTags, amIHost, roundContext);
             else await RunSingleWorldCoreAsync(accountName, groupTags, roundContext);
-            if (_expCapStopTriggered && _hostWorldRoom)
+            if (_expCapStopTriggered && (_hostWorldRoom || _pot?.Plan != null))
             {
                 allRoundsCompleted = false;
                 break; // 经验上限是有依据的停止，不把未完成的轮次写作完工。
             }
 
+            if (_pot?.Plan != null)
+            {
+                EnsureCooperativeExecutionAllowed();
+                if (!_standbyOnly && !_hostWorldExecutorReachedEnd)
+                    throw new HoeingStartupException("传三", "本轮未确认全部线路完成");
+                _pot.RecordWorld(roundHostPlayer.PlayerUid);
+            }
             // 重开续跑：本轮锄地核心已完成，发起房主记录该轮房主 UID 并落盘（绝不预写）。
             // 放在 if (round < totalRounds-1) 之前，确保最后一轮也被标记。
-            if (_isInitialHost && roundHostPlayer.PlayerUid is { Length: > 0 } completedHostUid)
+            if (_pot?.Plan == null && _isInitialHost && roundHostPlayer.PlayerUid is { Length: > 0 } completedHostUid)
                 _multiWorldProgressStore.MarkHostCompleted(completedHostUid, resumeOrderSignature);
 
             // 本轮结束：全员同步后离开世界（最后一轮不需要离开）
@@ -2660,7 +2710,7 @@ public partial class AutoHoeingTask : ISoloTask
             _completedNormally = true;
 
             // 重开续跑：整场全部完成，清空本地进度，避免下一整场首启被旧进度污染误跳。
-            if (_isInitialHost) _multiWorldProgressStore.Clear();
+            if (_pot?.Plan == null && _isInitialHost) _multiWorldProgressStore.Clear();
         }
         else
         {
@@ -2732,7 +2782,8 @@ public partial class AutoHoeingTask : ISoloTask
     {
         try
         {
-            var autoParty = new AutoPartyTask(waiting => _worldStateMonitor?.SetLocalResourceUpdateWaiting(waiting));
+            var autoParty = new AutoPartyTask(waiting => _worldStateMonitor?.SetLocalResourceUpdateWaiting(waiting))
+                { RequireVerifiedApplicant = _pot?.Plan != null };
             var roundRoster = RequiredWorldParticipants ?? _rotationStandbyRoles?.ExecutorUids
                 .Concat(_rotationStandbyRoles.StandbyUids ?? []).ToArray();
             var whitelist = string.IsNullOrEmpty(_config.RoomWhitelist)
@@ -2801,49 +2852,39 @@ public partial class AutoHoeingTask : ISoloTask
                 _logger.LogDebug("[多世界] 第 {Round} 轮已调用服务器的等待点重置接口", round + 1);
 
                 // 上传配置：使用第一任房主的配置（已在第1轮保存）
-                if (_firstHostConfig != null)
+                var locked = RequireRotationSnapshot(_firstHostConfig, _logger);
+                // 房主上传配置，带重试机制（最多3次）
+                bool uploadSuccess = false;
+                for (int retry = 1; retry <= 3; retry++)
                 {
-                    // 房主上传配置，带重试机制（最多3次）
-                    bool uploadSuccess = false;
-                    for (int retry = 1; retry <= 3; retry++)
+                    try
                     {
-                        try
-                        {
-                            await client.SetRoomConfigAsync(_firstHostConfig, _ct);
-                            uploadSuccess = true;
-                            _logger.LogInformation("[多世界] 第 {Round} 轮已上传第一任房主的配置（第{N}次尝试）", round + 1, retry);
+                        await client.SetRoomConfigAsync(locked, _ct);
+                        uploadSuccess = true;
+                        _logger.LogInformation("[多世界] 第 {Round} 轮已上传第一任房主的配置（第{N}次尝试）", round + 1, retry);
 
-                            // kazuha-declare-after-team-switch: 删除此处旧调用——
-                            // 此位置只在房主分支触发（成员永远不调用），且早于 line 1647 的 _multiplayerCoordinator 重建。
-                            // 新调用点已移至 RunMultiWorldAsync 主循环内 RunSingleWorldCoreAsync 之前，每轮所有客户端都触发。
-                            break;
-                        }
-                        catch (Exception ex)
-                        {
-                            if (retry < 3)
-                            {
-                                _logger.LogWarning(ex, "[多世界] 第 {Round} 轮上传配置失败（第{N}次尝试），2秒后重试", round + 1, retry);
-                                await Task.Delay(2000, _ct);
-                            }
-                            else
-                            {
-                                _logger.LogError(ex, "[多世界] 第 {Round} 轮上传配置失败（重试3次后仍失败），终止多世界模式", round + 1);
-                            }
-                        }
+                        // kazuha-declare-after-team-switch: 删除此处旧调用——
+                        // 此位置只在房主分支触发（成员永远不调用），且早于 line 1647 的 _multiplayerCoordinator 重建。
+                        // 新调用点已移至 RunMultiWorldAsync 主循环内 RunSingleWorldCoreAsync 之前，每轮所有客户端都触发。
+                        break;
                     }
-                    
-                    if (!uploadSuccess)
+                    catch (Exception ex)
                     {
-                        MarkPartyFailed("上传配置失败");
-                        _multiplayerCoordinator = null;
-                        return RoundSetupOutcome.Abort;
+                        if (retry < 3)
+                        {
+                            _logger.LogWarning(ex, "[多世界] 第 {Round} 轮上传配置失败（第{N}次尝试），2秒后重试", round + 1, retry);
+                            await Task.Delay(2000, _ct);
+                        }
+                        else
+                        {
+                            _logger.LogError(ex, "[多世界] 第 {Round} 轮上传配置失败（重试3次后仍失败），终止多世界模式", round + 1);
+                        }
                     }
                 }
-                else
+
+                if (!uploadSuccess)
                 {
-                    // 多世界模式下_firstHostConfig为null是严重错误，必须终止
-                    _logger.LogError("[多世界] 第 {Round} 轮房主缺少首轮保存的房间配置，无法让全队沿用同一份设置，停止轮换", round + 1);
-                    MarkPartyFailed("房主配置丢失");
+                    MarkPartyFailed("上传配置失败");
                     _multiplayerCoordinator = null;
                     return RoundSetupOutcome.Abort;
                 }
@@ -2963,6 +3004,11 @@ public partial class AutoHoeingTask : ISoloTask
                         using var readyCts = new CancellationTokenSource(TimeSpan.FromSeconds(_config.PartyTimeoutSeconds));
                         using var linked = CancellationTokenSource.CreateLinkedTokenSource(_ct, readyCts.Token);
                         using var reg = linked.Token.Register(() => hostReadyTcs.TrySetResult(false));
+                        while (_pot?.Plan != null && !hostReadyTcs.Task.IsCompleted)
+                        {
+                            if (await Task.WhenAny(hostReadyTcs.Task, Task.Delay(3000, linked.Token)) == hostReadyTcs.Task) break;
+                            if (!linked.IsCancellationRequested && await client.IsHostReadyAsync(linked.Token)) hostReadyTcs.TrySetResult(true);
+                        }
                         if (!await hostReadyTcs.Task)
                         {
                             if (_ct.IsCancellationRequested)
@@ -2997,54 +3043,9 @@ public partial class AutoHoeingTask : ISoloTask
                 if (hostConfig != null)
                 {
                     RequireMatchingRoomBatch(hostConfig);
-                    _config.SyncPointMinDistance = hostConfig.SyncPointMinDistance;
-                    _config.StartRouteIndex = hostConfig.StartRouteIndex;
-                    _config.RouteFilterKeywords = hostConfig.RouteFilterKeywords;
-                    // 线路重试模式关键词房主同步（hoeing-multiplayer-route-retry-mode §0 / EB-v2-4）
-                    _config.RouteRetryModeKeywords = hostConfig.RouteRetryModeKeywords;
-                    _config.UseFixedDebugRoutes = hostConfig.UseFixedDebugRoutes;
-                    _config.FixedDebugRoutePath = hostConfig.FixedDebugRoutePath;
-                    _config.DebugMode = hostConfig.DebugMode;
-                    _config.EnableKazuhaSync = hostConfig.EnableKazuhaSync;
-                    _config.KazuhaSyncWaitSeconds = hostConfig.KazuhaSyncWaitSeconds;
-                    _config.KazuhaSyncTimeoutSeconds = hostConfig.KazuhaSyncTimeoutSeconds;
-                    _config.KazuhaWaitSkillCdSeconds = hostConfig.KazuhaWaitSkillCdSeconds;
-                    _config.KazuhaSecondApproachMaxSteps = hostConfig.KazuhaSecondApproachMaxSteps;
-                    _config.PartyTimeoutSeconds = hostConfig.PartyTimeoutSeconds;
-                    _config.MultiWorldEnabled = hostConfig.MultiWorldEnabled;
-                    _config.MultiWorldCount = hostConfig.MultiWorldCount;
-                    _config.SelectedBuiltinRoute = hostConfig.SelectedBuiltinRoute;
-                    _config.FightExtraWaitSeconds = hostConfig.FightExtraWaitSeconds;
-                    _config.RejoinMaxWaitSeconds = hostConfig.RejoinMaxWaitSeconds;
-                    // === 集体卡死监测同步（multiplayer-mutual-wait-collective-skip §8.8）===
-                    _config.EnableMutualWaitCollectiveSkip = hostConfig.EnableMutualWaitCollectiveSkip;
-                    _config.EnableRouteAnchor = hostConfig.EnableRouteAnchor;
-                    _config.EnablePickupStop = hostConfig.EnablePickupStop;
-                    _config.MutualWaitMinWaitersRatio = hostConfig.MutualWaitMinWaitersRatio;
-                    _config.MutualWaitStableSeconds = hostConfig.MutualWaitStableSeconds;
-                    _config.MaxConsecutiveCollectiveSkips = hostConfig.MaxConsecutiveCollectiveSkips;
-                    // === 快速同步点抢报同步（multiplayer-fast-sync-host-controlled spec FR5）===
-                    _config.FastSyncPointEnabled = hostConfig.FastSyncPointEnabled;
-                    _config.FastSyncPathingDistance = FastSyncDecisions.ClampPathingDistance(hostConfig.FastSyncPathingDistance);
-                    _config.FastSyncTeleportLoadingDelayMs = FastSyncDecisions.ClampTeleportDelay(hostConfig.FastSyncTeleportLoadingDelayMs);
-                    // === 共享战斗配额结束同步同步（multiplayer-shared-fight-end-quorum-sync spec，多世界轮换块）===
-                    _config.SharedFightEndQuorumEnabled = hostConfig.SharedFightEndQuorumEnabled;
-                    _config.SharedFightEndQuorumRatio = Multiplayer.SharedFightEndQuorumDecisions.ClampRatio(hostConfig.SharedFightEndQuorumRatio);
-                    _config.LagSegmentThreshold = hostConfig.LagSegmentThreshold;
-                    // === 守护模式同步（hoeing-multiplayer-guard-auto-restart，多世界轮换块，成员回填房主下发值）===
-                    _config.HoeingGuardMode = hostConfig.HoeingGuardMode;
-                    _config.GuardUnexecutedRouteThreshold = Multiplayer.HoeingGuardDecisions.ClampThreshold(hostConfig.GuardUnexecutedRouteThreshold);
-                    AdoptRoomRoutePackage(hostConfig);
+                    if (_pot?.Plan != null) _pot.RequireHostSettings(hostConfig);
+                    ApplyWorldHostConfig(hostConfig);
                     await RunAutoUpdateRoutesAsync();
-                    _config.RoomWhitelist = hostConfig.RoomWhitelist ?? "";
-
-                    // === 执行期参数房主同步（hoeing-multiplayer-sync-execution-params §C2，多世界轮换块，R6）===
-                    ApplyHostExecParams(hostConfig);
-
-                    // 联机模式：设置战斗超时覆盖值（不修改原始配置）
-                    PathingConditionConfig.MultiplayerFightTimeoutOverride = hostConfig.FightTimeoutSeconds;
-                    // multiplayer-hoeing-selectable-fight-strategy §C5: 战斗策略开关纯本地，读本机 _config（不读 hostConfig）
-                    PathingConditionConfig.MultiplayerUseFixedFightStrategyOverride = _config.MultiplayerUseFixedFightStrategy;
 
                     _logger.LogInformation(
                         "[多世界] 第 {Round} 轮成员已同步房主配置：最小距离={Dist}，快速同步点抢报启用={FastEn}，路径距离阈值={FastDist:F1}米，传送延迟={FastDelay}ms，落后追赶阈值={Lag}段",
@@ -3073,6 +3074,7 @@ public partial class AutoHoeingTask : ISoloTask
                     return RoundSetupOutcome.Abort;
                 }
 
+                if (_pot?.Plan != null) await VerifyPotHostAsync(autoParty);
                 if (client.NegotiatesPlayerStandby) await ReportHostWorldMemberJoinedAsync(client);
                 else
                 {
@@ -4117,7 +4119,7 @@ public partial class AutoHoeingTask : ISoloTask
         int skippedCount = 0;   // 本轮被跳过的线路数（联机跳过/CD跳过，用于轮结束统计日志）
         var groupStartTime = DateTime.Now;
         double remainingEstimatedTime = totalEstimatedTime;
-        double skippedTime = 0;
+        double consumedEstimatedTime = 0;
 
         // 调试用：从指定索引开始（1-based，0表示从头）
         var startIndex = Math.Max(0, _config.StartRouteIndex - 1);
@@ -4372,7 +4374,6 @@ public partial class AutoHoeingTask : ISoloTask
             if (!_config.MultiplayerEnabled && _config.StartRouteIndex <= 0 && _cdManager.IsOnCooldown(route))
             {
                 _logger.LogInformation("路线 {Name} 未刷新，跳过", route.FileName);
-                skippedTime += route.AdjustedTime;
                 remainingEstimatedTime -= route.AdjustedTime;
                 skippedCount++;
                 continue;
@@ -4388,7 +4389,6 @@ public partial class AutoHoeingTask : ISoloTask
                 {
                     var hit = RouteKeywordFilterDecisions.MatchedKeyword(nameNoExt, keywords);
                     _logger.LogInformation("路线 {Name} 命中关键词「{Keyword}」，跳过", route.FileName, hit);
-                    skippedTime += route.AdjustedTime;
                     remainingEstimatedTime -= route.AdjustedTime;
                     skippedCount++;
                     continue;
@@ -4487,8 +4487,9 @@ public partial class AutoHoeingTask : ISoloTask
                     sw.Stop();
                     var duration = execResult.ActualDuration;
 
-                    // 更新剩余时间
+                    // 直接累计已执行线路的预计用时，避免从总量中扣除剩余和跳过用时产生消减误差。
                     remainingEstimatedTime -= route.AdjustedTime;
+                    consumedEstimatedTime += route.AdjustedTime;
 
                     // 联机模式：检测路线跳过（需求 1）
                     if (execResult.SkipRouteRequested && _multiplayerCoordinator != null && _coordinatorClientRef != null)
@@ -4719,11 +4720,7 @@ public partial class AutoHoeingTask : ISoloTask
 
                     // 计算预计剩余时间
                     var actualUsedTime = (DateTime.Now - groupStartTime).TotalSeconds;
-                    var consumedEstimated = totalEstimatedTime - remainingEstimatedTime - skippedTime;
-                    var predictRemaining = consumedEstimated > 0
-                        ? remainingEstimatedTime * actualUsedTime / consumedEstimated
-                        : remainingEstimatedTime;
-                    var tsRemain = TimeSpan.FromSeconds(Math.Max(0, predictRemaining));
+                    var tsRemain = EstimateRemainingTime(remainingEstimatedTime, consumedEstimatedTime, actualUsedTime);
 
                     _logger.LogInformation(
                         "{Prefix}第 {N}/{T} 条线路 {Name}：{Result}。该组预计剩余: {H}时{Min}分{S}秒",
@@ -4808,7 +4805,7 @@ public partial class AutoHoeingTask : ISoloTask
             // In rotating worlds an ordinary per-route skip does not stop the whole round.
             // Individual CD evidence is separate; only a genuinely completed route earns it.
             _hostWorldExecutorReachedEnd = startIndex < groupRoutes.Count
-                && (_multiWorldRoundLoopEngaged || groupRoutes.Skip(startIndex).All(hostWorldCompletedRoutes.Contains));
+                && (_multiWorldRoundLoopEngaged && _pot?.Plan == null || groupRoutes.Skip(startIndex).All(hostWorldCompletedRoutes.Contains));
             if (_pot != null)
             {
                 _pot.RecordCompletedRoutes(hostWorldCompletedRoutes.Count);
@@ -4816,12 +4813,26 @@ public partial class AutoHoeingTask : ISoloTask
                 {
                     // 普通单世界没有借世界的 finish 回执。末线全部执行者到齐再允许房主关房。
                     if (!_pot.IsSolo && !await new SyncBarrier(_coordinatorClientRef!).WaitAsync(
-                            "pot_end_1", _pot.Round.MemberNames.Count, 120, _ct))
+                            _pot.Plan == null ? "pot_end_1" : "chuansan_end_" + roundContext?.Round1Based, _pot.Round.MemberNames.Count, 120, _ct))
                         throw new MultiplayerSessionFailedException("本轮未确认所有罐子执行者收尾");
-                    _completedNormally = _hostWorldExecutorReachedEnd;
+                    if (_pot.Plan == null) _completedNormally = _hostWorldExecutorReachedEnd;
                 }
             }
         }
+    }
+
+    internal static TimeSpan EstimateRemainingTime(double remainingEstimatedTime, double consumedEstimatedTime, double actualUsedTime)
+    {
+        var remaining = Math.Max(0, remainingEstimatedTime);
+        var predicted = consumedEstimatedTime > 0
+            ? Math.Max(0, remaining * actualUsedTime / consumedEstimatedTime)
+            : remaining;
+
+        // 预测仅用于进度日志，无法转换为有效时长时沿用原始剩余用时。
+        if (!double.IsFinite(predicted) || predicted >= TimeSpan.MaxValue.TotalSeconds)
+            predicted = remaining;
+
+        return TimeSpan.FromSeconds(predicted);
     }
 
     /// <summary>
@@ -5603,39 +5614,12 @@ public partial class AutoHoeingTask : ISoloTask
             .ToList();
     }
 
-    /// <summary>
-    /// hoeing-multiplayer-sync-execution-params §C2：成员回填房主同步的 6 类执行期参数。
-    /// 单世界（~1140-1192）与多世界轮换（~2080-2115）两处回填共用，避免遗漏（DRY）。
-    /// 通道 D：PartyTimeoutAction 回填 _config（仅回填，成员超时行为不变，见 §C3）。
-    /// 通道 B：QuicklySkip/OnlyInTeleportRecover/CombatScriptEndDelayMs 写成员 _partyConfig（PathExecutor 读 PartyConfig.*）。
-    /// 通道 B'：PickDropsAfterFightEnabled/SwimmingEnabled/PickDropsAfterFightSeconds 写 _partyConfig.AutoFightConfig。
-    /// 通道 C：全局 PickDropsAfterFightSeconds（ScanPickTask 绕过 taskParams 读全局），存原值→覆盖，finally 恢复。
-    /// </summary>
-    private void ApplyHostExecParams(Multiplayer.Models.RoomConfig hostConfig)
+    // 首轮和轮换都只写本次任务副本。战后拾取时长由战斗参数传给 ScanPickTask，不改全局。
+    private void ApplyHostExecParams(RoomConfig hostConfig)
     {
-        // 通道 D：仅回填 _config，不改变成员超时行为
         _config.PartyTimeoutAction = hostConfig.PartyTimeoutAction;
-
-        // 通道 B / B'：写成员本机 _partyConfig（及其下挂 AutoFightConfig）
-        if (_partyConfig != null)
-        {
-            _partyConfig.QuicklySkip = hostConfig.QuicklySkip;
-            _partyConfig.CombatScriptEndDelayMs = SyncExecParamsDecisions.ClampDelayMs(hostConfig.CombatScriptEndDelayMs);
-            _partyConfig.OnlyInTeleportRecover = hostConfig.OnlyInTeleportRecover;
-            if (_partyConfig.AutoFightConfig != null)
-            {
-                _partyConfig.AutoFightConfig.PickDropsAfterFightEnabled = hostConfig.PickDropsAfterFightEnabled;
-                _partyConfig.AutoFightConfig.PickDropsAfterFightSeconds = SyncExecParamsDecisions.ClampSeconds(hostConfig.PickDropsAfterFightSeconds);
-                _partyConfig.AutoFightConfig.SwimmingEnabled = hostConfig.SwimmingEnabled;
-            }
-        }
-
-        // 通道 C：ScanPickTask 读全局 AutoFightConfig.PickDropsAfterFightSeconds，绕过 taskParams。
-        // 存原值（仅首次）→ 覆盖，finally（§C4）恢复。
-        _savedGlobalPickDropsAfterFightSeconds ??=
-            TaskContext.Instance().Config.AutoFightConfig.PickDropsAfterFightSeconds;
-        TaskContext.Instance().Config.AutoFightConfig.PickDropsAfterFightSeconds =
-            SyncExecParamsDecisions.ClampSeconds(hostConfig.PickDropsAfterFightSeconds);
+        _partyConfig ??= PathingPartyConfig.BuildDefault().CloneForSoloTask();
+        Service.ExternalInterface.RoomExecutionSettings.ApplyHostPartyValues(_partyConfig, hostConfig);
     }
 
     /// <summary>
@@ -5781,6 +5765,9 @@ public partial class AutoHoeingTask : ISoloTask
             _config.AutoLaunchAssistant = Get("autoLaunchAssistant", _config.AutoLaunchAssistant);
             NormalizeKazuhaTimeoutOrder(_config);
             _config.FightTimeoutSeconds = Get("fightTimeoutSeconds", _config.FightTimeoutSeconds);
+            _config.FightExtraWaitSeconds = Get("fightExtraWaitSeconds", _config.FightExtraWaitSeconds);
+            _config.RejoinMaxWaitSeconds = Get("rejoinMaxWaitSeconds", _config.RejoinMaxWaitSeconds);
+            _config.KazuhaReturnZeroCoordStableRetryCount = Get("kazuhaReturnZeroCoordStableRetryCount", _config.KazuhaReturnZeroCoordStableRetryCount);
             // === 集体卡死监测（multiplayer-mutual-wait-collective-skip §8.8 / OQ-1~OQ-5 默认值）===
             _config.EnableMutualWaitCollectiveSkip = Get("enableMutualWaitCollectiveSkip", _config.EnableMutualWaitCollectiveSkip);
             // 路线边界锚点（默认 false；第一版不进设置界面，仅配置 JSON / 房主下发）

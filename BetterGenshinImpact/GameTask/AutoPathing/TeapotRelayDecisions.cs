@@ -7,7 +7,7 @@ using BetterGenshinImpact.GameTask.AutoPathing.Model.Enum;
 
 namespace BetterGenshinImpact.GameTask.AutoPathing;
 
-internal enum TravelAvailability { Unknown, Ready, Active, Cooling, Unavailable, CheckingCooldown, ShortCooldown, TrySkill }
+internal enum TravelAvailability { Unknown, Ready, Active, Cooling, Unavailable, CheckingCooldown, ShortCooldown, TrySkill, Reboard, CheckBoard }
 
 internal static class TeapotRelayDecisions
 {
@@ -48,6 +48,9 @@ internal static class TeapotRelayDecisions
 
     internal const double ShortCooldownSeconds = 2;
 
+    internal static bool AwaitingMavuikaStart(bool attempted, DateTime castAt, DateTime now) =>
+        attempted && now >= castAt && now - castAt < TimeSpan.FromSeconds(2);
+
     internal static TravelAvailability ActiveCooldown(DateTime readyAt, DateTime now)
     {
         var remaining = (readyAt - now).TotalSeconds;
@@ -63,9 +66,9 @@ internal static class TeapotRelayDecisions
     internal static bool ShouldReprobeAfterTrial(bool beforeAttempt, double? seconds, DateTime capturedAt, DateTime now) =>
         beforeAttempt && (seconds is not > 0 || capturedAt.AddSeconds(seconds.Value) <= now);
 
-    internal static bool CanTrialStartup(string name, bool anastasyaNormalIcon, bool attempted, DateTime cooldownUntil,
+    internal static bool CanTrialStartup(string name, bool startupIconConfirmed, bool attempted, DateTime cooldownUntil,
         DateTime retryAfter, DateTime now) => !attempted && cooldownUntil <= now && retryAfter <= now &&
-            (name != Anastasya || anastasyaNormalIcon);
+            (name is not (Anastasya or "玛薇卡") || startupIconConfirmed);
 
     internal static double? ParseCooldown(string? text, double maximum)
     {
@@ -95,19 +98,21 @@ internal static class TeapotRelayDecisions
         return readyObserved || readyAt != default ? TravelAvailability.Ready : TravelAvailability.Unknown;
     }
 
-    // 已在场且有技能时不切人；实际 CD 正在识别或剩余不超过 2 秒时，也保留当前角色边跑边等。
-    // 未知只允许在没有已知可用项时有限探测。
+    // 已在场且有技能时不切人。明确的再次上车证据优先于冰神短 CD；仅待核实的机会不打断短等待。
     internal static string? Choose(string? active, IReadOnlyList<string> candidates, Func<string, TravelAvailability> availability)
     {
         if (active != null && candidates.Contains(active))
         {
             var current = availability(active);
             if (current is TravelAvailability.Active or TravelAvailability.Ready or TravelAvailability.TrySkill) return active;
-            if (current is TravelAvailability.CheckingCooldown or TravelAvailability.ShortCooldown) return null;
+            if (current is TravelAvailability.CheckingCooldown or TravelAvailability.ShortCooldown)
+                return active == Anastasya && candidates.Contains("玛薇卡") && availability("玛薇卡") == TravelAvailability.Reboard
+                    ? "玛薇卡" : null;
         }
-        return candidates.FirstOrDefault(name => availability(name) is TravelAvailability.Ready or TravelAvailability.Active)
+        return candidates.FirstOrDefault(name => availability(name) is TravelAvailability.Ready or TravelAvailability.Active or TravelAvailability.Reboard)
             ?? (active != null && candidates.Contains(active) && availability(active) == TravelAvailability.Unknown ? active : null)
-            ?? candidates.FirstOrDefault(name => availability(name) == TravelAvailability.Unknown);
+            ?? candidates.FirstOrDefault(name => availability(name) == TravelAvailability.Unknown)
+            ?? candidates.FirstOrDefault(name => availability(name) == TravelAvailability.CheckBoard);
     }
 
     internal static bool GroundTravel(string? move) => move == MoveModeEnum.Run.Code || move == MoveModeEnum.Dash.Code;
@@ -134,9 +139,20 @@ internal static class TeapotRelayDecisions
         ContinuousTravelDecisions.PlainPath(next) && GroundTravel(next!.MoveMode) &&
         nextDistance is double length && double.IsFinite(length) && length >= 0;
 
-    internal static bool Approaching(string mode, Waypoint current, Waypoint? next, double? nextDistance, double distance, double minimum, bool turnTooSharp) =>
-        distance <= Math.Min(Math.Max(6, minimum), mode == "连续赶路" ? 40 : 30) &&
-        (!CanContinue(mode, current, next, nextDistance) || turnTooSharp);
+    internal static int ApproachDistance(string mode, string? avatar) =>
+        avatar == Anastasya ? 25 : mode == "连续赶路" ? 40 : 30;
+
+    // 玛薇卡/冰神的启动距离与制动独立；瓦雷莎和希诺宁仍使用原接近策略。
+    internal static bool Approaching(string mode, Waypoint current, Waypoint? next, double? nextDistance,
+        double distance, string? avatar, double startupDistance, bool turnTooSharp)
+    {
+        double approach = ApproachDistance(mode, avatar);
+        if (avatar is not ("玛薇卡" or Anastasya)) approach = Math.Min(Math.Max(6, startupDistance), approach);
+        return distance <= approach && (!CanContinue(mode, current, next, nextDistance) || turnTooSharp);
+    }
+
+    internal static double MavuikaMovementMinimum(bool riding, int startupDistance, double approachDistance) =>
+        riding ? Math.Max(10, approachDistance) : startupDistance;
 
     internal static bool SharpTurn(Waypoint? previous, Waypoint current, Waypoint? next, string? avatar)
     {
@@ -166,6 +182,7 @@ internal sealed class TeapotStallJump
     internal (double X, double Y)? Anchor => _anchor;
     internal (double X, double Y)? BlockedAt => _blockedAt;
     internal void MarkJumpIssued(TimeSpan now) => _jumpGraceUntil = now.Add(TimeSpan.FromSeconds(2.5));
+    internal bool InJumpGrace(TimeSpan now) => _anchor != null && now >= _since && now <= _jumpGraceUntil;
 
     internal static bool ValidPosition(double x, double y) => double.IsFinite(x) && double.IsFinite(y) && (x != 0 || y != 0);
     internal static bool Moved(double x, double y, double fromX, double fromY) => (x - fromX) * (x - fromX) + (y - fromY) * (y - fromY) >= 1;
@@ -202,7 +219,7 @@ internal sealed class TeapotStallJump
     internal TeapotStallAction Observe(double x, double y, TimeSpan now, bool eligible, bool skillActive = false, bool allowJumpGrace = false)
     {
         bool valid = ValidPosition(x, y);
-        bool preserve = allowJumpGrace && _anchor != null && now >= _since && now <= _jumpGraceUntil;
+        bool preserve = allowJumpGrace && InJumpGrace(now);
         if (!eligible || !valid)
         {
             // 自己触发的跳跃可能短暂出现飞行/攀爬图标或定位漏检。保留起点与 4 秒时钟，

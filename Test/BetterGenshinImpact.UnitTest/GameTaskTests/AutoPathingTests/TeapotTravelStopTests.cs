@@ -1,0 +1,425 @@
+using BetterGenshinImpact.Core.Config;
+using BetterGenshinImpact.Core.Input;
+using BetterGenshinImpact.Service;
+using BetterGenshinImpact.Core.Simulator.Extensions;
+using BetterGenshinImpact.GameTask.AutoFight.Script;
+using BetterGenshinImpact.GameTask.AutoPathing;
+using BetterGenshinImpact.GameTask.AutoPathing.Model;
+using BetterGenshinImpact.GameTask.AutoPathing.Model.Enum;
+using Moq;
+using OpenCvSharp;
+
+namespace BetterGenshinImpact.UnitTest.GameTaskTests.AutoPathingTests;
+
+[Collection("GlobalConfigService")]
+public class TeapotTravelStopTests
+{
+    private readonly Waypoint _previous = new() { X = 50, Y = 100, MoveMode = "run" };
+    private readonly Waypoint _point = new() { X = 100, Y = 100, MoveMode = "dash" };
+    private readonly TeapotApproachGuard _guard = new();
+    private TeapotApproachAction Sample(float x, float y, long tick, bool eligible = true, bool allowPass = true, double radius = 4) =>
+        _guard.Observe(_point, _previous, new Point2f(x, y), tick, eligible, radius, allowPass);
+
+    [Fact]
+    public void CrossingAtSharpActualAngleFinishesOnlyThePlainPoint()
+    {
+        var next = new Waypoint { X = 150, Y = 100, MoveMode = "run" };
+        double turn = ContinuousTravelDecisions.ActualTurnAngle(_previous, _point, next, new(104, 108), new Point2f(96, 92));
+        Assert.True(ContinuousTravelDecisions.TurnTooSharp(turn, "玛薇卡"));
+        Assert.Equal(TeapotApproachAction.None, Sample(96, 92, 100));
+        Assert.Equal(TeapotApproachAction.Passed, Sample(104, 108, 200));
+    }
+
+    [Theory]
+    [InlineData("target", null, null, true)]
+    [InlineData("path", "fight", null, true)]
+    [InlineData("path", "combat_script", null, true)]
+    [InlineData("path", null, "sync", true)]
+    [InlineData("path", null, null, false)]
+    public void CrossingProtectedPointCanOnlyBrake(string type, string? action, string? sync, bool allowPass)
+    {
+        _point.Type = type;
+        _point.Action = action;
+        _point.SyncPointId = sync;
+        Sample(92, 100, 100);
+        Assert.Equal(TeapotApproachAction.Brake, Sample(108, 100, 200, allowPass: allowPass));
+    }
+
+    [Fact]
+    public void NearMissNeedsTwoOutwardSamplesAndDoesNotWidenDenseRadius()
+    {
+        Sample(94, 103, 100, radius: 2);
+        Assert.Equal(TeapotApproachAction.None, Sample(102, 103, 200, radius: 2));
+        Assert.Equal(TeapotApproachAction.None, Sample(105, 103, 300, radius: 2));
+        Assert.Equal(TeapotApproachAction.Brake, Sample(109, 103, 400, radius: 2));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(-1)]
+    public void BothOrbitDirectionsBrakeWithoutWaitingForAFullLap(int direction)
+    {
+        for (int i = 0; i <= 6; i++)
+        {
+            double angle = i * direction * Math.PI / 10;
+            Assert.Equal(i == 6 ? TeapotApproachAction.Brake : TeapotApproachAction.None,
+                Sample(100 + (float)(10 * Math.Cos(angle)), 100 + (float)(10 * Math.Sin(angle)), i * 100));
+        }
+    }
+
+    [Fact]
+    public void BackAndForthChasingBrakesEvenWhenAnglesCancel()
+    {
+        for (int i = 0; i < 15; i++)
+            Assert.Equal(TeapotApproachAction.None, Sample(90, i % 2 == 0 ? 95 : 105, i * 100));
+        Assert.Equal(TeapotApproachAction.Brake, Sample(90, 105, 1500));
+    }
+
+    [Fact]
+    public void NormalApproachSmallWobbleAndStationaryWallDoNotBrake()
+    {
+        for (int i = 0; i < 15; i++) Assert.Equal(TeapotApproachAction.None, Sample(75 + i, 100, i * 100));
+        for (int i = 15; i < 35; i++) Assert.Equal(TeapotApproachAction.None, Sample(90, 99 + i % 2, i * 100));
+        for (int i = 35; i < 80; i++) Assert.Equal(TeapotApproachAction.None, Sample(90, 100, i * 100));
+        Assert.Equal(TeapotApproachAction.None, Sample(98, 100, 8000));
+    }
+
+    [Fact]
+    public void InvalidStaleRepeatedReversedAndJumpingSamplesNeverProvePassage()
+    {
+        Sample(92, 100, 100);
+        Assert.Equal(TeapotApproachAction.None, Sample(108, 100, 100));
+        Assert.Equal(TeapotApproachAction.None, Sample(108, 100, 700));
+        Assert.Equal(TeapotApproachAction.None, Sample(92, 100, 800));
+        Assert.Equal(TeapotApproachAction.None, Sample(100, 100, 900, eligible: false));
+        Assert.Equal(TeapotApproachAction.None, Sample(108, 100, 1000));
+        Assert.Equal(TeapotApproachAction.None, Sample(80, 100, 1100));
+        Assert.Equal(TeapotApproachAction.None, Sample(120, 100, 1200));
+    }
+
+    [Fact]
+    public async Task BrakeBlocksForwardUntilConfirmedAndTurnedAndResetsAtNextWaypoint()
+    {
+        await using var point = new PathExecutor.TeapotHurryOnState();
+        point.BeginApproachStop(TeapotApproachAction.Brake, 2);
+        Assert.False(point.CanResumeForward);
+        point.TravelStopReady = true;
+        point.ConfirmTravelStopped();
+        Assert.False(point.CanResumeForward);
+        point.FinishApproachTurn();
+        Assert.True(point.CanResumeForward);
+        Assert.True(point.TravelStopRequested);
+        Assert.False(point.SprintMouseLogo);
+        Assert.Equal(2, point.StopDistance);
+        await using var next = new PathExecutor.TeapotHurryOnState();
+        Assert.False(next.TravelStopRequested);
+        Assert.True(next.SprintMouseLogo);
+        Assert.Equal(4, next.StopDistance);
+    }
+
+    [Theory]
+    [InlineData("玛薇卡", "dash", "fight")]
+    [InlineData("安娜丝塔夏", "run", null)]
+    [InlineData("希诺宁", "dash", null)]
+    public void WalkingReviewKeepsForwardThroughDismountAndBrakesBeforeSwitch(string role, string move, string? action)
+    {
+        var property = typeof(ConfigService).GetProperty(nameof(ConfigService.Config))!;
+        var previous = ConfigService.Config;
+        property.SetValue(null, new AllConfig());
+        try
+        {
+            var channel = new Mock<IInputChannel>();
+            using var scope = InputHub.BeginOperation(CancellationToken.None, channel.Object);
+            var state = new TeapotTravelStopState();
+            _point.Action = action;
+            Assert.True(state.CanKeepWalking(true, role, _point, move, new(75, 100), 25, 1000, 0));
+            var step = state.Observe(TeapotFooting.ActiveSkill, 1000, 1000, true, role);
+            PathExecutor.ApplyStopInput(state, TeapotFooting.ActiveSkill, step);
+            Assert.True(state.CanKeepWalking(false, role, _point, move, new(79, 100), 21, 1100, 5));
+            PathExecutor.ApplyStopInput(state, TeapotFooting.Transition, TeapotTravelStopStep.Wait);
+            channel.Verify(c => c.SimulateAction(GIActions.ElementalSkill, KeyType.KeyPress), Times.Once);
+            channel.Verify(c => c.SimulateAction(GIActions.MoveForward, It.IsAny<KeyType>()), Times.Never);
+            PathExecutor.ApplyStopInput(state, TeapotFooting.ActiveSkill, TeapotTravelStopStep.Switch);
+            channel.Verify(c => c.SimulateAction(GIActions.MoveForward, KeyType.KeyUp), Times.Once);
+            Assert.False(state.CanKeepWalking(false, role, _point, move, new(80, 100), 20, 1200, 0));
+        }
+        finally { property.SetValue(null, previous); }
+    }
+
+    [Theory]
+    [InlineData("瓦雷莎", "run", "path", null)]
+    [InlineData("希诺宁", "dash", "target", null)]
+    [InlineData("玛薇卡", "walk", "path", null)]
+    [InlineData("玛薇卡", "fly", "path", null)]
+    [InlineData("玛薇卡", "dash", "target", null)]
+    [InlineData("安娜丝塔夏", "dash", "path", "combat_script")]
+    public void WalkingReviewExcludesOtherMovementAndActionBoundaries(string role, string move, string type, string? action)
+    {
+        _point.Type = type;
+        _point.Action = action;
+        Assert.False(new TeapotTravelStopState().CanKeepWalking(true, role, _point, move, new(75, 100), 25, 1000, 0));
+    }
+
+    [Fact]
+    public void F021SlowSamplingDoesNotBrakeAt23UnitsWithStableHeading()
+    {
+        var state = new TeapotTravelStopState();
+        _point.Action = "fight";
+        Assert.True(state.CanKeepWalking(true, "玛薇卡", _point, "dash", new(65.4f, 100), 34.6, 1000, 0));
+        Assert.True(state.CanKeepWalking(false, "玛薇卡", _point, "dash", new(76.5f, 100), 23.5, 1275, -3));
+        Assert.False(state.CanKeepWalking(false, "玛薇卡", _point, "dash", new(90, 100), 10, 1490, 0));
+    }
+
+    [Theory]
+    [InlineData(88f, 1100L, 0f)] // 已到制动距离
+    [InlineData(84f, 1100L, 0f)] // 步幅过大，下一帧可能越点
+    [InlineData(120f, 1100L, 0f)] // 经过节点
+    [InlineData(74f, 1100L, 0f)] // 远离节点
+    [InlineData(79f, 1000L, 0f)] // 重复帧
+    [InlineData(79f, 1301L, 0f)] // 采样中断
+    [InlineData(79f, 1100L, 15f)]
+    [InlineData(79f, 1100L, null)]
+    public void WalkingReviewRejectsUnsafeProgress(float x, long tick, float? angle)
+    {
+        var state = new TeapotTravelStopState();
+        Assert.True(state.CanKeepWalking(true, "玛薇卡", _point, "dash", new(75, 100), 25, 1000, 0));
+        Assert.False(state.CanKeepWalking(false, "玛薇卡", _point, "dash", new(x, 100), Math.Abs(100 - x), tick, angle));
+    }
+
+    [Fact]
+    public async Task ForwardResumeWaitsForStopConfirmationAndRespectsStallPause()
+    {
+        await using var point = new PathExecutor.TeapotHurryOnState();
+        Assert.True(point.CanResumeForward);
+        point.TravelStopRequested = true;
+        Assert.False(point.CanResumeForward);
+        point.ConfirmTravelStopped(); // 后台赶路清理本身不能代替停车确认。
+        Assert.False(point.CanResumeForward);
+        point.TravelStopReady = true;
+        Assert.True(point.CanResumeForward);
+        point.StallPauseUntil = long.MaxValue;
+        Assert.False(point.CanResumeForward);
+    }
+
+    [Fact]
+    public void AirborneAtArrivalLandsBeforeDismountAndRequiresTwoGroundFrames()
+    {
+        var state = new TeapotTravelStopState();
+        Assert.Equal(TeapotTravelStopStep.Land, state.Observe(TeapotFooting.Airborne, 1000, 1000, true));
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.Airborne, 1200, 1200, true));
+        Assert.Equal(TeapotTravelStopStep.Land, state.Observe(TeapotFooting.Airborne, 1800, 1800, true));
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.ActiveSkill, 2100, 2100, true)); // 空格提示瞬时消失不等于已落地
+        Assert.Equal(TeapotTravelStopStep.Dismount, state.Observe(TeapotFooting.ActiveSkill, 2400, 2400, true));
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.Transition, 2600, 2600, true));
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.Ground, 3100, 3100, true));
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.Ground, 3100, 3200, true)); // 重复截图不能确认
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.Ground, 3200, 3200, true));
+        Assert.Equal(TeapotTravelStopStep.Ready, state.Observe(TeapotFooting.Ground, 3300, 3300, true));
+        Assert.True(state.HasActed);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FailedDismountRetriesAndOnlySwitchesWhenAllowed(bool allowSwitch)
+    {
+        var state = new TeapotTravelStopState();
+        Assert.Equal(TeapotTravelStopStep.Dismount, state.Observe(TeapotFooting.ActiveSkill, 1000, 1000, allowSwitch));
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.ActiveSkill, 1500, 1500, allowSwitch));
+        Assert.Equal(TeapotTravelStopStep.Dismount, state.Observe(TeapotFooting.ActiveSkill, 2200, 2200, allowSwitch));
+        Assert.Equal(allowSwitch ? TeapotTravelStopStep.Switch : TeapotTravelStopStep.Dismount,
+            state.Observe(TeapotFooting.ActiveSkill, 3400, 3400, allowSwitch));
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.Unknown, 3700, 3700, allowSwitch));
+        Assert.Equal(TeapotTravelStopStep.Failed, state.Observe(TeapotFooting.Unknown, 13000, 13000, allowSwitch));
+    }
+
+    [Fact]
+    public void UnknownOrTransitionDoesNotSendEOrPretendGroundConfirmed()
+    {
+        var state = new TeapotTravelStopState();
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.Unknown, 1000, 1000, true));
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.Transition, 5000, 5000, true));
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.Ground, 5100, 5100, true));
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.Unknown, 5200, 5200, true));
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.Ground, 5300, 5300, true));
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.Ground, 5400, 5400, true));
+        Assert.Equal(TeapotTravelStopStep.Ready, state.Observe(TeapotFooting.Ground, 5500, 5500, true));
+        Assert.False(state.HasActed);
+    }
+
+    [Theory]
+    [InlineData("玛薇卡")]
+    [InlineData("希诺宁")]
+    [InlineData("安娜丝塔夏")]
+    public void ActiveSkillRolesLeaveWithEAndConfirmGround(string role)
+    {
+        var state = new TeapotTravelStopState();
+        Assert.Equal(TeapotTravelStopStep.Dismount, state.Observe(TeapotFooting.ActiveSkill, 1000, 1000, true, role));
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.Transition, 1100, 1100, true, role));
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.Ground, 1500, 1500, true, role));
+        Assert.Equal(TeapotTravelStopStep.Ready, state.Observe(TeapotFooting.Ground, 1700, 1700, true, role));
+        Assert.True(state.NeedsReposition);
+    }
+
+    [Fact]
+    public void MavuikaExitCooldownNeedsDismountAndStableIndependentFrames()
+    {
+        var state = new TeapotTravelStopState();
+        TeapotTravelStopStep Observe(TeapotFooting footing, long tick) => state.Observe(footing, tick, tick, true, "玛薇卡");
+        Assert.Equal(TeapotTravelStopStep.Wait, Observe(TeapotFooting.ExitCooldown, 100));
+        Assert.Equal(TeapotTravelStopStep.Wait, Observe(TeapotFooting.ExitCooldown, 400));
+        Assert.Equal(TeapotTravelStopStep.Wait, Observe(TeapotFooting.ExitCooldown, 700));
+        Assert.Equal(TeapotTravelStopStep.Dismount, Observe(TeapotFooting.ActiveSkill, 1000));
+        Assert.Equal(TeapotTravelStopStep.Wait, Observe(TeapotFooting.ExitCooldown, 1100));
+        Assert.Equal(TeapotTravelStopStep.Wait, Observe(TeapotFooting.ExitCooldown, 1300));
+        Assert.Equal(TeapotTravelStopStep.Wait, Observe(TeapotFooting.Transition, 1400)); // 下车箭头仍在
+        Assert.Equal(TeapotTravelStopStep.Wait, Observe(TeapotFooting.ExitCooldown, 1500));
+        Assert.Equal(TeapotTravelStopStep.Wait, Observe(TeapotFooting.ExitCooldown, 2000));
+        Assert.Equal(TeapotTravelStopStep.Wait, Observe(TeapotFooting.ExitCooldown, 2000));
+        Assert.Equal(TeapotTravelStopStep.Ready, Observe(TeapotFooting.ExitCooldown, 2100));
+    }
+
+    [Fact]
+    public void VaresaConfirmsGroundDuringBrakeWithoutASecondWait()
+    {
+        var state = new TeapotTravelStopState();
+        TeapotTravelStopStep Observe(TeapotFooting footing, long tick) => state.Observe(footing, tick, tick, true, "瓦雷莎");
+        Assert.Equal(TeapotTravelStopStep.Brake, Observe(TeapotFooting.BrakeRequired, 1000));
+        Assert.Equal(TeapotTravelStopStep.Wait, Observe(TeapotFooting.Braking, 1100));
+        Assert.Equal(TeapotTravelStopStep.Wait, Observe(TeapotFooting.Braking, 1200));
+        Assert.Equal(TeapotTravelStopStep.Wait, Observe(TeapotFooting.Braking, 1299));
+        Assert.Equal(TeapotTravelStopStep.Ready, Observe(TeapotFooting.Braking, 1300));
+        Assert.False(state.NeedsReposition);
+    }
+
+    [Theory]
+    [InlineData(5, false)]
+    [InlineData(16, true)]
+    public async Task VaresaResumesOnlyAfterConfirmedBrakeAndOnlyOutsideArrivalRadius(int distance, bool forward)
+    {
+        var property = typeof(ConfigService).GetProperty(nameof(ConfigService.Config))!;
+        var previous = ConfigService.Config;
+        property.SetValue(null, new AllConfig());
+        try
+        {
+            var channel = new Mock<IInputChannel>();
+            channel.SetupGet(c => c.Keyboard).Returns(new Mock<IKeyboardInput>().Object);
+            using var scope = InputHub.BeginOperation(CancellationToken.None, channel.Object);
+            await using var point = new PathExecutor.TeapotHurryOnState { TravelStopRequested = true, HurryOnLogo = false };
+            var state = point.TravelStop;
+            state.Observe(TeapotFooting.BrakeRequired, 1000, 1000, true, "瓦雷莎");
+            state.Observe(TeapotFooting.Braking, 1100, 1100, true, "瓦雷莎");
+            Assert.False(PathExecutor.ContinueAfterGroundReview(point, false, distance, true));
+            Assert.Equal(TeapotTravelStopStep.Ready, state.Observe(TeapotFooting.Braking, 1300, 1300, true, "瓦雷莎"));
+            point.TravelStopReady = true;
+            Assert.False(PathExecutor.ContinueAfterGroundReview(point, false, distance, false));
+            Assert.True(PathExecutor.ContinueAfterGroundReview(point, false, distance, true));
+            channel.Verify(c => c.SimulateAction(GIActions.MoveForward, KeyType.KeyDown), forward ? Times.Once() : Times.Never());
+            channel.Verify(c => c.SimulateAction(GIActions.ElementalSkill, It.IsAny<KeyType>()), Times.Never);
+        }
+        finally { property.SetValue(null, previous); }
+    }
+
+    [Fact]
+    public void VaresaInterruptedBrakeRequiresFreshGroundEvidence()
+    {
+        var state = new TeapotTravelStopState();
+        TeapotTravelStopStep Observe(TeapotFooting footing, long tick) => state.Observe(footing, tick, tick, true, "瓦雷莎");
+        Assert.Equal(TeapotTravelStopStep.Brake, Observe(TeapotFooting.BrakeRequired, 1000));
+        Assert.Equal(TeapotTravelStopStep.Wait, Observe(TeapotFooting.Braking, 1100));
+        Assert.Equal(TeapotTravelStopStep.Wait, Observe(TeapotFooting.Unknown, 1200));
+        Assert.Equal(TeapotTravelStopStep.Wait, Observe(TeapotFooting.Braking, 1300));
+        Assert.Equal(TeapotTravelStopStep.Ready, Observe(TeapotFooting.Braking, 1400));
+    }
+
+    [Fact]
+    public void VaresaBrakesWithOriginal300MsAndNeverSendsE()
+    {
+        var state = new TeapotTravelStopState();
+        Assert.Equal(TeapotTravelStopStep.Brake, state.Observe(TeapotFooting.BrakeRequired, 1000, 1000, true, "瓦雷莎"));
+        Assert.False(state.BrakeConfirmed("瓦雷莎", 1299));
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.BrakeRequired, 1200, 1200, true, "瓦雷莎"));
+        Assert.True(state.BrakeConfirmed("瓦雷莎", 1300));
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.Ground, 1300, 1300, true, "瓦雷莎"));
+        Assert.Equal(TeapotTravelStopStep.Ready, state.Observe(TeapotFooting.Ground, 1500, 1500, true, "瓦雷莎"));
+        Assert.False(state.NeedsReposition); // 单纯松W不应反复补走精确节点
+    }
+
+    [Fact]
+    public void SwitchingToAnotherTravelRoleRequiresThatRoleToStopToo()
+    {
+        var state = new TeapotTravelStopState();
+        Assert.Equal(TeapotTravelStopStep.Dismount, state.Observe(TeapotFooting.ActiveSkill, 1000, 1000, true, "玛薇卡"));
+        Assert.Equal(TeapotTravelStopStep.Dismount, state.Observe(TeapotFooting.ActiveSkill, 2200, 2200, true, "玛薇卡"));
+        Assert.Equal(TeapotTravelStopStep.Switch, state.Observe(TeapotFooting.ActiveSkill, 3400, 3400, true, "玛薇卡"));
+        Assert.Equal(TeapotTravelStopStep.Brake, state.Observe(TeapotFooting.BrakeRequired, 3600, 3600, true, "瓦雷莎"));
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.Ground, 3900, 3900, true, "瓦雷莎"));
+        Assert.Equal(TeapotTravelStopStep.Ready, state.Observe(TeapotFooting.Ground, 4100, 4100, true, "瓦雷莎"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void UncertainSkillOnConfirmedGroundUsesSwitchFallbackNotBlindE(bool allowSwitch)
+    {
+        var state = new TeapotTravelStopState();
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.GroundUncertain, 1000, 1000, allowSwitch, "安娜丝塔夏"));
+        Assert.Equal(TeapotTravelStopStep.Wait, state.Observe(TeapotFooting.GroundUncertain, 3900, 3900, allowSwitch, "安娜丝塔夏"));
+        Assert.Equal(allowSwitch ? TeapotTravelStopStep.Switch : TeapotTravelStopStep.Wait,
+            state.Observe(TeapotFooting.GroundUncertain, 4000, 4000, allowSwitch, "安娜丝塔夏"));
+        Assert.Equal(TeapotTravelStopStep.Land, state.Observe(TeapotFooting.Airborne, 4100, 4100, allowSwitch, "安娜丝塔夏")); // 空中只允许落地，不切角色。
+    }
+
+    [Fact]
+    public void ConfirmedOtherRoleCanContinueWithoutE()
+    {
+        var state = new TeapotTravelStopState();
+        Assert.Equal(TeapotTravelStopStep.Ready, state.Observe(TeapotFooting.OtherRole, 1000, 1000, true));
+        Assert.False(state.HasActed);
+    }
+
+    [Fact]
+    public void CompatibleContinuousPointDoesNotForceLandingButTargetAndSharpTurnDo()
+    {
+        var path = new Waypoint { Type = WaypointType.Path.Code, MoveMode = MoveModeEnum.Dash.Code };
+        var next = new Waypoint { Type = WaypointType.Path.Code, MoveMode = MoveModeEnum.Dash.Code };
+        Assert.False(TeapotTravelStopDecisions.NeedsStop("连续赶路", path, next, 70, 4, false, false));
+        Assert.True(TeapotTravelStopDecisions.NeedsStop("连续赶路", path, next, 70, 38, true, false));
+        Assert.False(TeapotTravelStopDecisions.NeedsStop("连续赶路", path, next, 70, 41, true, false));
+        path.Type = WaypointType.Target.Code;
+        Assert.True(TeapotTravelStopDecisions.RequiresFineFooting(path));
+        Assert.True(TeapotTravelStopDecisions.NeedsStop("连续赶路", path, next, 70, 5, false, true));
+        path.MoveMode = MoveModeEnum.Walk.Code;
+        Assert.True(TeapotTravelStopDecisions.NeedsStop("连续赶路", path, next, 70, 80, false, true));
+        path.MoveMode = MoveModeEnum.Fly.Code;
+        Assert.False(TeapotTravelStopDecisions.NeedsStop("连续赶路", path, next, 70, 4, true, true));
+    }
+
+    [Theory]
+    [InlineData("pick_around", true)]
+    [InlineData("pick_up_collect", true)]
+    [InlineData("nahida_collect", true)]
+    [InlineData("mining", true)]
+    [InlineData("fight", false)]
+    [InlineData("stop_flying", false)]
+    [InlineData("log_output", false)]
+    public void FineActionsRequireFootingWithoutAffectingExplicitAirActions(string action, bool expected)
+    {
+        var point = new Waypoint { Type = WaypointType.Path.Code, MoveMode = MoveModeEnum.Run.Code, Action = action };
+        Assert.Equal(expected, TeapotTravelStopDecisions.RequiresFineFooting(point));
+    }
+
+    [Fact]
+    public void GenericFineScriptIsProtectedButExplicitSkillOrJumpScriptRetainsItsBehavior()
+    {
+        var point = new Waypoint { Type = WaypointType.Path.Code, MoveMode = MoveModeEnum.Run.Code, Action = ActionEnum.CombatScript.Code };
+        var fine = new CombatScript([], [new CombatCommand("", "w(0.2)"), new CombatCommand("", "keypress(F)")]);
+        var skill = new CombatScript(["玛薇卡"], [new CombatCommand("玛薇卡", "e"), new CombatCommand("", "w(0.2)")]);
+        var jump = new CombatScript([], [new CombatCommand("", "j"), new CombatCommand("", "w(0.2)")]);
+        Assert.True(TeapotTravelStopDecisions.RequiresFineFooting(point, fine));
+        Assert.False(TeapotTravelStopDecisions.RequiresFineFooting(point, skill));
+        Assert.False(TeapotTravelStopDecisions.RequiresFineFooting(point, jump));
+        Assert.True(TeapotTravelStopDecisions.IsSpecialScript(skill));
+        Assert.True(TeapotTravelStopDecisions.IsSpecialScript(jump));
+    }
+}

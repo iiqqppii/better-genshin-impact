@@ -100,6 +100,30 @@ public class TeapotRelayTests
         Assert.Equal(45, new PathingPartyConfig().TeapotVaresaDistance);
     }
 
+    [Fact]
+    public void ArrivalDistancesPreserveOldDefaultsAndSerializeIndependently()
+    {
+        var options = BetterGenshinImpact.Service.ConfigService.JsonOptions;
+        var config = JsonSerializer.Deserialize<PathingPartyConfig>("""{"distance": 62, "teapotVaresaDistance": 60}""", options)!;
+        Assert.Equal(8, config.TeapotMavuikaArrivalDistance);
+        Assert.Equal(10, config.TeapotVaresaArrivalDistance);
+        Assert.Equal(6, config.TeapotXilonenArrivalDistance);
+        Assert.Equal(6, config.TeapotAnastasyaArrivalDistance);
+        config.TeapotMavuikaArrivalDistance = 18;
+        config.TeapotVaresaArrivalDistance = 12;
+        config.TeapotXilonenArrivalDistance = 3;
+        config.TeapotAnastasyaArrivalDistance = 7;
+        var restored = JsonSerializer.Deserialize<PathingPartyConfig>(JsonSerializer.Serialize(config, options), options)!;
+        Assert.Equal(18, restored.TeapotMavuikaArrivalDistance);
+        Assert.Equal(12, restored.TeapotVaresaArrivalDistance);
+        Assert.Equal(3, restored.TeapotXilonenArrivalDistance);
+        Assert.Equal(7, restored.TeapotAnastasyaArrivalDistance);
+        Assert.Equal(60, restored.TeapotVaresaDistance);
+        Assert.Equal(12, restored.CloneForSoloTask().TeapotVaresaArrivalDistance);
+        restored.TeapotVaresaArrivalDistance = -1;
+        Assert.Equal(1, restored.TeapotVaresaArrivalDistance);
+    }
+
     [Theory]
     [InlineData(61, "瓦雷莎")]
     [InlineData(60, "安娜丝塔夏")]
@@ -249,6 +273,13 @@ public class TeapotRelayTests
     [InlineData("玛薇卡", "ShortCooldown", "Ready", null)]
     [InlineData("安娜丝塔夏", "Ready", "ShortCooldown", null)]
     [InlineData("安娜丝塔夏", "Ready", "CheckingCooldown", null)]
+    [InlineData("安娜丝塔夏", "Reboard", "ShortCooldown", "玛薇卡")]
+    [InlineData("安娜丝塔夏", "Reboard", "CheckingCooldown", "玛薇卡")]
+    [InlineData("安娜丝塔夏", "Reboard", "Active", "安娜丝塔夏")]
+    [InlineData("安娜丝塔夏", "Reboard", "Ready", "安娜丝塔夏")]
+    [InlineData("安娜丝塔夏", "CheckBoard", "Cooling", "玛薇卡")]
+    [InlineData("安娜丝塔夏", "CheckBoard", "ShortCooldown", null)]
+    [InlineData("安娜丝塔夏", "CheckBoard", "CheckingCooldown", null)]
     [InlineData("玛薇卡", "CheckingCooldown", "Unknown", null)]
     [InlineData("玛薇卡", "TrySkill", "Ready", "玛薇卡")]
     [InlineData("安娜丝塔夏", "Ready", "TrySkill", "安娜丝塔夏")]
@@ -273,7 +304,7 @@ public class TeapotRelayTests
         Assert.False(TeapotRelayDecisions.CanTrialStartup(avatar, true, false, now.AddSeconds(5), default, now));
         Assert.True(TeapotRelayDecisions.CanTrialStartup(avatar, true, false, now, default, now));
         Assert.False(TeapotRelayDecisions.CanTrialStartup(avatar, true, false, default, now.AddMilliseconds(500), now));
-        Assert.Equal(avatar != "安娜丝塔夏", TeapotRelayDecisions.CanTrialStartup(avatar, false, false, default, default, now));
+        Assert.Equal(avatar is not ("安娜丝塔夏" or "玛薇卡"), TeapotRelayDecisions.CanTrialStartup(avatar, false, false, default, default, now));
     }
 
     [Fact]
@@ -326,6 +357,50 @@ public class TeapotRelayTests
     [InlineData("", null)]
     public void CooldownParserDistinguishesShortCdAndUnknown(string? text, double? expected) =>
         Assert.Equal(expected, TeapotRelayDecisions.ParseCooldown(text, 15));
+
+    [Fact]
+    public void MavuikaBoardableFrameCompletesGroundReviewWithoutBreakingForward()
+    {
+        var stop = new TeapotTravelStopState();
+        Assert.Equal(TeapotTravelStopStep.Dismount, stop.Observe(TeapotFooting.ActiveSkill, 1000, 1000, true, "玛薇卡"));
+        Assert.Equal(TeapotTravelStopStep.Wait, stop.Observe(TeapotFooting.Boardable, 1100, 1100, true, "玛薇卡"));
+        Assert.Equal(TeapotTravelStopStep.Wait, stop.Observe(TeapotFooting.Boardable, 1100, 1300, true, "玛薇卡"));
+        Assert.Equal(TeapotTravelStopStep.Ready, stop.Observe(TeapotFooting.Boardable, 1300, 1300, true, "玛薇卡"));
+    }
+
+    [Fact]
+    public void MavuikaCanBeSelectedForReboardingDuringBattleCooldownButCannotPressFromCache()
+    {
+        var now = new DateTime(2026, 12, 26, 16, 47, 2, DateTimeKind.Utc);
+        var cast = now.AddSeconds(-6);
+        var access = new TeapotMavuikaBoardAccess();
+        var skill = TeapotRelayDecisions.BackgroundCooldown(false, now, default, false, default, cast, 9, 0, default, default);
+        Assert.Equal(TravelAvailability.Cooling, skill);
+        access.Observe(TeapotMavuikaIcon.Boardable, now);
+        Assert.Equal(TravelAvailability.Reboard, access.Background(skill, now.AddMilliseconds(500), cast));
+        access.ConsumeForSwitch(cast);
+        Assert.Equal(TravelAvailability.Cooling, access.Background(skill, now.AddSeconds(1), cast));
+        Assert.False(TeapotMavuikaRideState.CanStart(TeapotMavuikaIcon.Cooldown));
+        Assert.False(TeapotMavuikaRideState.CanStart(TeapotMavuikaIcon.Unknown));
+        Assert.True(TeapotMavuikaRideState.CanStart(TeapotMavuikaIcon.Boardable));
+    }
+
+    [Fact]
+    public void MavuikaBackgroundProbeIsBoundedPerCastAndDoesNotRenewStaleEvidence()
+    {
+        var now = new DateTime(2026, 12, 26, 16, 47, 2, DateTimeKind.Utc);
+        var cast = now.AddSeconds(-6);
+        var access = new TeapotMavuikaBoardAccess();
+        Assert.Equal(TravelAvailability.CheckBoard, access.Background(TravelAvailability.Cooling, now, cast));
+        access.ConsumeForSwitch(cast);
+        Assert.Equal(TravelAvailability.Cooling, access.Background(TravelAvailability.Cooling, now, cast));
+        access.Observe(TeapotMavuikaIcon.Boardable, now);
+        Assert.Equal(TravelAvailability.Cooling, access.Background(TravelAvailability.Cooling, now.AddSeconds(3), cast));
+        Assert.Equal(TravelAvailability.CheckBoard, access.Background(TravelAvailability.Cooling, now.AddSeconds(1), now.AddMilliseconds(1)));
+        access.Observe(TeapotMavuikaIcon.Riding, now);
+        Assert.Equal(TravelAvailability.Cooling, access.Background(TravelAvailability.Cooling, now, cast));
+        Assert.Equal(TravelAvailability.Cooling, access.Background(TravelAvailability.Cooling, now, default));
+    }
 
     [Fact]
     public void NewerBattleCooldownOverridesOldReadyAndSingleCdDoesNotProveNoVaresaCharges()
@@ -520,15 +595,42 @@ public class TeapotRelayTests
     }
 
     [Fact]
+    public void MavuikaStartupConfirmationIsProtectedAcrossDistanceThreshold()
+    {
+        var cast = DateTime.UtcNow;
+        Assert.True(TeapotRelayDecisions.AwaitingMavuikaStart(true, cast, cast.AddMilliseconds(1500)));
+        Assert.False(TeapotRelayDecisions.AwaitingMavuikaStart(true, cast, cast.AddSeconds(2)));
+        Assert.False(TeapotRelayDecisions.AwaitingMavuikaStart(false, cast, cast.AddMilliseconds(100)));
+    }
+
+    [Fact]
+    public void StartupAndBrakingAreSeparateAndIceRemainsEligibleAfterMavuikaEnds()
+    {
+        var point = new Waypoint { Type = WaypointType.Path.Code, MoveMode = MoveModeEnum.Dash.Code };
+        var straight = new Waypoint { Type = WaypointType.Path.Code, MoveMode = MoveModeEnum.Dash.Code };
+        var fight = new Waypoint { Type = WaypointType.Path.Code, MoveMode = MoveModeEnum.Dash.Code, Action = ActionEnum.Fight.Code };
+        Assert.False(TeapotRelayDecisions.Approaching("连续赶路", point, straight, 60, 29, "玛薇卡", 45, false));
+        Assert.True(TeapotRelayDecisions.Approaching("连续赶路", point, straight, 60, 38, "玛薇卡", 20, true));
+        Assert.True(TeapotRelayDecisions.Approaching("连续赶路", point, fight, 60, 38, "玛薇卡", 90, false));
+        Assert.False(TeapotRelayDecisions.Approaching("连续赶路", point, fight, 60, 35, "安娜丝塔夏", 30, false));
+        Assert.False(TeapotRelayDecisions.Approaching("连续赶路", point, fight, 60, 35, "瓦雷莎", 30, false));
+        Assert.True(TeapotRelayDecisions.Approaching("连续赶路", point, fight, 60, 29, "希诺宁", 30, false));
+        var eligible = TeapotRelayDecisions.StartupCandidates("玛薇卡", "安娜丝塔夏",
+            ["玛薇卡", "安娜丝塔夏"], 35, role => role == "玛薇卡" ? 45 : 30,
+            role => !TeapotRelayDecisions.Approaching("连续赶路", point, fight, 60, 35, role, role == "玛薇卡" ? 45 : 30, false));
+        Assert.Equal(new[] { "安娜丝塔夏" }, eligible); // 只在先前技能确认结束后才走启动筛选
+    }
+
+    [Fact]
     public void OnlyPlainContinuousGroundNodesCarryTravelOver()
     {
         var current = new Waypoint { Type = WaypointType.Path.Code, MoveMode = MoveModeEnum.Run.Code };
         var next = new Waypoint { Type = WaypointType.Path.Code, MoveMode = MoveModeEnum.Dash.Code };
         Assert.True(TeapotRelayDecisions.CanContinue("连续赶路", current, next, 60));
         Assert.False(TeapotRelayDecisions.CanContinue("精准靠近", current, next, 60));
-        Assert.True(TeapotRelayDecisions.Approaching("连续赶路", current, next, 60, 20, 45, true));
+        Assert.True(TeapotRelayDecisions.Approaching("连续赶路", current, next, 60, 20, "玛薇卡", 45, true));
         next.Type = WaypointType.Target.Code;
-        Assert.True(TeapotRelayDecisions.Approaching("连续赶路", current, next, 60, 20, 45, false));
+        Assert.True(TeapotRelayDecisions.Approaching("连续赶路", current, next, 60, 20, "玛薇卡", 45, false));
         Assert.False(TeapotRelayDecisions.CanTravel("安娜丝塔夏", MoveModeEnum.Climb.Code, true));
         Assert.True(TeapotRelayDecisions.CanTravel("玛薇卡", MoveModeEnum.Fly.Code, true));
         Assert.False(TeapotRelayDecisions.CanTravel("玛薇卡", MoveModeEnum.Fly.Code, false));
@@ -655,6 +757,107 @@ public class TeapotRelayTests
         Assert.True(stall.IsBlocked(0, 0, true));
         Assert.False(stall.IsBlocked(101, 100, true));
         Assert.False(stall.IsBlocked(100, 100, true));
+    }
+
+    [Theory]
+    [InlineData(false, "玛薇卡")]
+    [InlineData(false, "瓦雷莎")]
+    [InlineData(false, "希诺宁")]
+    [InlineData(true, "安娜丝塔夏")]
+    [InlineData(true, "玛薇卡")]
+    [InlineData(true, "瓦雷莎")]
+    [InlineData(true, "希诺宁")]
+    public void OrdinaryEscapeRequiresAnEntireNewWindowAfterConfirmedExit(bool relay, string role)
+    {
+        var point = new PathExecutor.TeapotHurryOnState { StallManaged = !relay, RelayManaged = relay };
+        var stall = new TeapotStallJump();
+        var location = new OpenCvSharp.Point2f(100, 100);
+        var start = DateTime.UnixEpoch;
+        var window = new OrdinaryStuckWindow(start);
+        bool Stuck(int ms) => window.Observe(location, start.AddMilliseconds(ms), 0, point.OwnsStallDetection);
+
+        // 先积累到再来一个样本就会触发的程度。只配置角色、尚未启动技能时普通寻路照常采样。
+        for (int i = 1; i <= 8; i++) Assert.False(Stuck(i * 1001));
+        for (int i = 0; i <= 4; i++)
+        {
+            int tick = 9000 + i * 1000;
+            var now = TimeSpan.FromMilliseconds(tick);
+            // 跳跃后持续漏检至第 4 秒，不能清掉这轮计时，也不能把旧样本交回普通脱困。
+            point.ObserveSkillTravel(i <= 2, tick, !stall.InJumpGrace(now));
+            Assert.True(point.OwnsStallDetection);
+            Assert.False(Stuck(tick));
+            var action = stall.Observe(100, 100, now, point.SkillTravelActive, true, true);
+            if (action == TeapotStallAction.Jump) stall.MarkJumpIssued(now);
+            Assert.Equal(i == 2 ? TeapotStallAction.Jump : i == 4 ? TeapotStallAction.ExitHurry : TeapotStallAction.None, action);
+        }
+
+        point.BeginStallExit(location);
+        var exit = Assert.IsType<TeapotTravelStopState>(point.StallExit);
+        var brake = role == "瓦雷莎";
+        Assert.Equal(brake ? TeapotTravelStopStep.Brake : TeapotTravelStopStep.Dismount,
+            exit.Observe(brake ? TeapotFooting.BrakeRequired : TeapotFooting.ActiveSkill, 13100, 13100, false, role));
+        Assert.Equal(TeapotTravelStopStep.Wait, exit.Observe(TeapotFooting.Unknown, 13400, 13400, false, role));
+        Assert.True(point.StallMovementPaused);
+        Assert.False(Stuck(14134));
+        Assert.Equal(TeapotTravelStopStep.Wait, exit.Observe(TeapotFooting.Ground, 14300, 14300, false, role));
+        Assert.Equal(TeapotTravelStopStep.Ready, exit.Observe(TeapotFooting.Ground, 14500, 14500, false, role));
+        stall.BlockAt(100, 100);
+        point.StallBlockedLastFrame = true;
+        point.ConfirmTravelStopped();
+        Assert.False(point.TravelStopRequested);
+        Assert.False(point.StallMovementPaused);
+        Assert.True(point.StallSuppressSprint);
+        Assert.False(point.OwnsStallDetection);
+        Assert.False(Stuck(15000));
+        for (int i = 1; i <= 8; i++)
+        {
+            Assert.True(stall.IsBlocked(100, 100, true));
+            Assert.False(Stuck(15000 + i * 1034));
+        }
+        Assert.True(Stuck(15000 + 9 * 1034));
+        Assert.False(stall.IsBlocked(101, 100, true));
+    }
+
+    [Fact]
+    public void FreshWalkingAfterTravelPreservesOrdinarySamplingAndProgressThresholds()
+    {
+        var start = DateTime.UnixEpoch;
+        var window = new OrdinaryStuckWindow(start);
+        bool Stuck(int ms, float x, int compensation = 0) =>
+            window.Observe(new OpenCvSharp.Point2f(x, 100), start.AddMilliseconds(ms), compensation, false);
+        for (int i = 1; i <= 8; i++) Assert.False(Stuck(i * 1001, 100));
+        Assert.False(Stuck(9508, 100, 500)); // 严格大于 1000ms + 补偿时间
+        Assert.True(Stuck(9509, 100, 500));
+        window.Suspend();
+        Assert.False(Stuck(30000, 100));
+        for (int i = 1; i <= 8; i++) Assert.False(Stuck(30000 + i * 1001, 100));
+        Assert.False(Stuck(39009, 103)); // 位移等于 3 时不能脱困
+        for (int i = 10; i <= 20; i++) Assert.False(Stuck(30000 + i * 1001, 103 + i));
+    }
+
+    [Fact]
+    public void SkillStartupAndUnknownFramesDoNotHandControlToOrdinaryEscape()
+    {
+        var point = new PathExecutor.TeapotHurryOnState { StallManaged = true };
+        Assert.False(point.OwnsStallDetection);
+        point.MarkSkillInput();
+        Assert.True(point.OwnsStallDetection);
+        point.ConfirmTravelStopped();
+        point.ObserveSkillTravel(true, 1000, true);
+        point.ObserveSkillTravel(false, 1100, true);
+        point.ObserveSkillTravel(false, 1300, false);
+        point.ObserveSkillTravel(null, 1400, true);
+        point.ObserveSkillTravel(false, 1500, true);
+        point.ObserveSkillTravel(false, 1500, true);
+        Assert.True(point.OwnsStallDetection);
+        point.ObserveSkillTravel(false, 1700, true);
+        Assert.False(point.OwnsStallDetection);
+        point.BeginStallExit(new OpenCvSharp.Point2f(100, 100));
+        Assert.True(point.OwnsStallDetection);
+        var exit = point.StallExit!;
+        Assert.Equal(TeapotTravelStopStep.Wait, exit.Observe(TeapotFooting.Unknown, 2000, 2000, false));
+        Assert.Equal(TeapotTravelStopStep.Failed, exit.Observe(TeapotFooting.Unknown, 14000, 14000, false));
+        Assert.True(point.OwnsStallDetection);
     }
 
     [Fact]

@@ -16,6 +16,40 @@ namespace BetterGenshinImpact.GameTask.AutoHoeing;
 public partial class AutoHoeingTask
 {
 
+    // 首轮只锁定已确认的房主快照；换房必须使用首轮快照，禁止回退到本机默认值。
+    internal static RoomConfig? FirstWorldSnapshot(bool multiWorld, RoomConfig? confirmed)
+        => multiWorld ? confirmed : null;
+
+    internal static bool MissingRequiredHostConfig(bool multiWorld, bool coordinated, RoomConfig? confirmed, ILogger logger)
+    {
+        if (confirmed != null || !multiWorld && !coordinated) return false;
+        logger.LogError("[联机] 成员连续 3 次未取得房主配置，无法确认本轮使用的设置，结束组队准备");
+        return true;
+    }
+
+    internal static RoomConfig RequireRotationSnapshot(RoomConfig? first, ILogger logger)
+    {
+        if (first != null) return first;
+        logger.LogError("[多世界] 房主缺少首轮保存的房间配置，无法让全队沿用同一份设置，停止轮换");
+        throw new HoeingStartupException("世界轮换", "缺少首轮房主设置，不能使用本机默认值");
+    }
+
+    internal static void FillHostExecutionValues(RoomConfig room, PathingPartyConfig? party, AllConfig global)
+    {
+        var fight = party is { Enabled: true, AutoFightEnabled: true } ? party.AutoFightConfig : global.AutoFightConfig;
+        var timing = party is { Enabled: true } || party?.RoomPartyValues?.ContainsKey("recoverTiming") == true
+            ? party!.RecoverTiming : global.PathingConditionConfig.RecoverTiming;
+        var values = party?.RoomPartyValues;
+        room.PickDropsAfterFightEnabled = (values?.ContainsKey("pickDropsAfterFightEnabled") == true ? party!.AutoFightConfig : fight).PickDropsAfterFightEnabled;
+        room.PickDropsAfterFightSeconds = SyncExecParamsDecisions.ClampSeconds(
+            (values?.ContainsKey("pickDropsAfterFightSeconds") == true ? party!.AutoFightConfig : fight).PickDropsAfterFightSeconds);
+        room.SwimmingEnabled = (values?.ContainsKey("swimmingEnabled") == true ? party!.AutoFightConfig : fight).SwimmingEnabled;
+        room.QuicklySkip = party?.QuicklySkip ?? false;
+        room.CombatScriptEndDelayMs = SyncExecParamsDecisions.ClampDelayMs(party?.CombatScriptEndDelayMs ?? 900);
+        room.OnlyInTeleportRecover = timing == RecoverTiming.OnlyTeleport;
+        room.RoomRecoverTiming = (int)timing;
+    }
+
     private void ApplyWorldHostConfig(RoomConfig hostConfig)
     {
         AdoptRoomRoutePackage(hostConfig);
@@ -66,7 +100,8 @@ public partial class AutoHoeingTask
         if (_pot == null) ApplyHostExecParams(hostConfig);
 
         // 联机模式：设置战斗超时覆盖值（不修改原始配置）
-        PathingConditionConfig.MultiplayerFightTimeoutOverride = hostConfig.FightTimeoutSeconds;
+        _config.FightTimeoutSeconds = hostConfig.FightTimeoutSeconds;
+        PathingConditionConfig.MultiplayerFightTimeoutOverride = _config.FightTimeoutSeconds;
         // multiplayer-hoeing-selectable-fight-strategy §C5: 战斗策略开关纯本地，读本机 _config（不读 hostConfig）
         PathingConditionConfig.MultiplayerUseFixedFightStrategyOverride = _config.MultiplayerUseFixedFightStrategy;
 
@@ -381,6 +416,9 @@ public partial class AutoHoeingTask
             }
             if (admission == null) throw new InvalidOperationException("开队预判未获得服务端身份");
             if (admission.Snapshot.Stage == "Legacy") { AdoptManualParty(admission.Snapshot); return false; }
+            if (_pot?.Plan is { } expected && (!admission.Snapshot.CandidateHostUids.SequenceEqual(expected.Worlds)
+                || !admission.Snapshot.ParticipantUids.ToHashSet().SetEquals(_pot.Round.MemberNames.Keys)))
+                throw new HoeingStartupException("传三世界", "服务端计划与本组指定世界或成员不一致");
             _worldPlanAdmission = admission;
             _isInitialHost = isHost;
             _firstHostConfig = admission.Snapshot.HostConfig;
@@ -389,6 +427,7 @@ public partial class AutoHoeingTask
             var preview = _config.SoloDebugMode ? (Known: false, Count: 0)
                 : admission.Snapshot.CandidateHostUids.Contains(_config.PlayerUid)
                     ? PreviewOwnWorld() : (Known: true, Count: 0);
+            if (_pot?.Plan != null && !preview.Known) throw new HoeingStartupException("传三世界", "未能读取指定世界线路包或冷却记录");
             var plan = await client.ReportWorldPlanAsync(admission, preview.Known, preview.Count, ct);
             while (plan.Stage == "Planning")
             {
@@ -405,6 +444,8 @@ public partial class AutoHoeingTask
             if (plan.Stage == "Legacy") { _worldPlanAdmission = null; return false; }
             if (plan.Stage is not ("Committed" or "NoWork"))
                 throw new InvalidOperationException("开队预判未共同确认: " + plan.Stage);
+            if (_pot?.Plan is { } order && !plan.RemainingHostUids.SequenceEqual(order.Worlds.Where(plan.RemainingHostUids.Contains)))
+                throw new HoeingStartupException("传三世界", "剩余世界顺序与派工不一致");
             _worldStartPlan = plan;
             budget.CancelAfter(TimeSpan.FromSeconds(Math.Max(30, _config.PartyTimeoutSeconds) * 3.0));
             _logger.LogInformation("[续开重跑] 原计划 {Original}；剩余世界 {Remaining}",

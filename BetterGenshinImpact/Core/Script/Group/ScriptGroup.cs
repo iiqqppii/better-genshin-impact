@@ -72,6 +72,7 @@ public partial class ScriptGroup : ObservableObject
                 ConfigService.ServantFiles.Save(Global.UserRoot,
                     ConfigService.ServantFiles.Snapshot(Config.PathingConfig.AutoFightConfig), Name);
             File.Move(tempPath, fullPath, overwrite: true);
+            Service.ExternalInterface.RoomExecutionSettings.NotifyChanged();
         }
         finally
         {

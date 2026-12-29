@@ -1,11 +1,66 @@
 using System.Runtime.CompilerServices;
 using BetterGenshinImpact.GameTask.AutoFight.Model;
 using BetterGenshinImpact.GameTask.AutoPathing;
+using BetterGenshinImpact.GameTask.AutoPathing.Model;
 
 namespace BetterGenshinImpact.UnitTest.GameTaskTests.AutoPathingTests;
 
 public class TeapotHurryDistanceTests
 {
+    [Theory]
+    [InlineData("fight", 80.0)]
+    [InlineData("combat_script", 112.8)]
+    public void F021ShortApproachDoesNotStartABoardAndImmediateExit(string action, double remaining)
+    {
+        var distance = new TeapotTravelDistance();
+        var target = new Waypoint { MoveMode = "dash", Action = action };
+        distance.Publish(remaining, 1000, true);
+        var plan = distance.PlanGround("连续赶路", target, null, null, "玛薇卡", 45, false);
+        Assert.False(distance.TryRead(1000, plan.StartDistance, out _, out _));
+        Assert.True(plan.StartDistance > plan.ExitDistance);
+        Assert.True(plan.NeedsExit(remaining - 25)); // 已在车上时提前退出，不再等到剩余 40 才开始。
+        distance.Publish(180, 1200, true);
+        Assert.True(distance.TryRead(1200, plan.StartDistance, out _, out _));
+    }
+
+    [Theory]
+    [InlineData("玛薇卡")]
+    [InlineData("安娜丝塔夏")]
+    [InlineData("瓦雷莎")]
+    [InlineData("希诺宁")]
+    public void GroundPlanReservesExitOnlyAtBoundariesAndRespectsConfiguredStart(string role)
+    {
+        var distance = new TeapotTravelDistance();
+        var point = new Waypoint { MoveMode = "dash" };
+        var next = new Waypoint { MoveMode = "run" };
+        var straight = distance.PlanGround("连续赶路", point, next, 60, role, 45, false);
+        Assert.Equal(45, straight.StartDistance);
+        Assert.False(straight.NeedsExit(0));
+        var turn = distance.PlanGround("连续赶路", point, next, 60, role, 45, true);
+        Assert.True(turn.NeedsExit(turn.ExitDistance));
+        Assert.False(turn.NeedsExit(turn.ExitDistance + 1));
+        Assert.True(turn.StartDistance > turn.ExitDistance);
+        Assert.True(turn.StartDistance >= 45);
+        Assert.Equal(300, distance.PlanGround("连续赶路", point, next, 60, role, 300, true).StartDistance);
+    }
+
+    [Fact]
+    public void ExitLeadTracksFreshClosingSpeedAndIgnoresDuplicateOrLostFrames()
+    {
+        var distance = new TeapotTravelDistance();
+        distance.Publish(120, 1000, true);
+        var slow = distance.PlanGround("连续赶路", "玛薇卡", 45, true);
+        distance.Publish(109, 1200, true);
+        var fast = distance.PlanGround("连续赶路", "玛薇卡", 45, true);
+        Assert.True(fast.ExitDistance > slow.ExitDistance);
+        distance.Publish(80, 1200, true);
+        Assert.Equal(fast, distance.PlanGround("连续赶路", "玛薇卡", 45, true));
+        distance.Publish(80, 1300, false);
+        Assert.False(distance.TryRead(1300, -1, out _, out _));
+        distance.Publish(77, 1400, true);
+        Assert.Equal(slow, distance.PlanGround("连续赶路", "玛薇卡", 45, true));
+    }
+
     [Fact]
     public void LatestDistanceOverridesActionStartupDistance()
     {
@@ -105,17 +160,317 @@ public class TeapotHurryDistanceTests
         Assert.Equal(expected, TeapotTravelDistance.LegacyApproach(mode, distance, nextHasAction, "玛薇卡", continuousApproach));
 
     [Theory]
-    [InlineData(30, true)]
-    [InlineData(100, false)] // 即使数值仍大于阈值，失识也不补按
-    public async Task JumpSequenceStopsAfterLatestDistanceBecomesIneligible(double nextDistance, bool matched)
+    [InlineData(false, 3, false, 0)] // 特征模型单独命中下车不能确认摩托
+    [InlineData(false, 3, true, 3)] // 实际白/金星形图标不是下车箭头
+    [InlineData(true, 1, false, 2)]
+    [InlineData(false, 1, false, 3)]
+    [InlineData(false, 2, false, 1)]
+    [InlineData(false, 4, false, 0)]
+    public void MavuikaOnlyDismountArrowConfirmsRide(bool arrow, int icon, bool star, int expected) =>
+        Assert.Equal((TeapotMavuikaIcon)expected, TeapotMavuikaRideState.Classify(arrow, icon, star));
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task BoardSequenceUsesFixedTimeBurstBeforeAnyObservation(int initial)
+    {
+        long tick = 0;
+        var presses = new List<long>();
+        var result = await TeapotMavuikaRideState.RunBoardSequenceAsync((TeapotMavuikaIcon)initial,
+            _ => { presses.Add(tick); return true; }, () =>
+            {
+                Assert.Equal(6, presses.Count); // 整组按键不读取图标，不会被确认边界截断
+                Assert.True(tick >= 950);
+                return Task.FromResult(tick < 1100 ? TeapotMavuikaIcon.Cooldown : TeapotMavuikaIcon.Riding);
+            }, ms => { tick += ms; return Task.CompletedTask; }, () => tick);
+        Assert.Equal(new long[] { 0, 150, 300, 450, 600, 750 }, presses);
+        Assert.Equal(MavuikaBoardOutcome.Confirmed, result.Outcome);
+        Assert.Equal(6, result.Presses);
+        Assert.Equal(initial == 3, result.SkillPressSent);
+    }
+
+    [Theory]
+    [InlineData(0, 6)] // 无可靠画面，不在组间盲按
+    [InlineData(1, 12)] // 确认未上车，补完整下一组
+    [InlineData(3, 12)]
+    [InlineData(4, 6)] // CD期间只观察，不发新组
+    public async Task BoardSequenceRetriesOnlyAfterGroupAndRespectsTotalDeadline(int after, int expected)
+    {
+        long tick = 0;
+        var presses = new List<long>();
+        var result = await TeapotMavuikaRideState.RunBoardSequenceAsync(TeapotMavuikaIcon.SkillReady,
+            _ => { presses.Add(tick); return true; }, () => Task.FromResult((TeapotMavuikaIcon)after),
+            ms => { tick += ms; return Task.CompletedTask; }, () => tick);
+        Assert.Equal(expected, presses.Count);
+        Assert.Equal(MavuikaBoardOutcome.Unconfirmed, result.Outcome);
+        Assert.True(tick >= TeapotMavuikaRideState.BoardStartupMs);
+        Assert.True(tick <= TeapotMavuikaRideState.BoardStartupMs + 100);
+    }
+
+    [Fact]
+    public async Task LostFirstGroupContinuesSecondCompleteGroupWithoutRepeatingStartupDecision()
+    {
+        long tick = 0;
+        int presses = 0;
+        var result = await TeapotMavuikaRideState.RunBoardSequenceAsync(TeapotMavuikaIcon.SkillReady,
+            _ => { presses++; return true; }, () => Task.FromResult(presses < 12
+                ? TeapotMavuikaIcon.Boardable : TeapotMavuikaIcon.Riding),
+            ms => { tick += ms; return Task.CompletedTask; }, () => tick);
+        Assert.Equal(12, presses);
+        Assert.Equal(MavuikaBoardOutcome.Confirmed, result.Outcome);
+        Assert.True(tick < TeapotMavuikaRideState.BoardStartupMs);
+    }
+
+    [Fact]
+    public async Task BoardSequenceUsesStartupDistanceOnlyForFirstPress()
+    {
+        long tick = 1000;
+        var distance = new TeapotTravelDistance();
+        distance.Publish(65, tick, true);
+        bool jumpAuthorized = distance.TryRead(tick, 60, out _, out _);
+        var presses = new List<int>();
+        var result = await TeapotMavuikaRideState.RunBoardSequenceAsync(TeapotMavuikaIcon.SkillReady, press =>
+        {
+            if (press == 1 && !distance.TryRead(tick, 45, out _, out _)) return false;
+            presses.Add(press);
+            return true;
+        }, () => Task.FromResult(TeapotMavuikaIcon.Riding), ms =>
+        {
+            tick += ms;
+            distance.Publish(43.2, 1000, true); // 已跌破45且帧过期，不能拆散已开始的序列
+            return Task.CompletedTask;
+        }, () => tick);
+        Assert.Equal(Enumerable.Range(1, 6), presses);
+        Assert.Equal(MavuikaBoardOutcome.Confirmed, result.Outcome);
+        // 第一次判断65已批准跳飞，等上车后43.2仍执行本次动作；真正制动区例外。
+        distance.Publish(43.2, tick, true);
+        Assert.True(jumpAuthorized);
+        Assert.False(distance.TryRead(tick, 60, out _, out _));
+        var jumps = new List<int>();
+        await MwkFlyJumpDecisions.RunJumpSequenceAsync(press =>
+        {
+            if (!jumpAuthorized || !distance.CanContinueStartedJump(tick, 40, false)) return false;
+            jumps.Add(press);
+            return true;
+        }, ms => { tick += ms; return Task.CompletedTask; });
+        Assert.Equal(new[] { 1, 2, 3, 4 }, jumps);
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(4, false)]
+    [InlineData(2, true)]
+    public async Task NoNewBoardSequenceWhenAlreadyRidingOrNotReady(int initial, bool confirmed)
+    {
+        var result = await TeapotMavuikaRideState.RunBoardSequenceAsync((TeapotMavuikaIcon)initial,
+            _ => throw new InvalidOperationException("未授权不得按E"), () => throw new InvalidOperationException(),
+            _ => Task.CompletedTask, () => 0);
+        Assert.Equal(0, result.Presses);
+        Assert.Equal(confirmed ? MavuikaBoardOutcome.Confirmed : MavuikaBoardOutcome.Unconfirmed, result.Outcome);
+    }
+
+    [Theory]
+    [InlineData(true, 0, true)] // 飞行路点确认上车后直接接入计划飞行
+    [InlineData(true, 1, false)]
+    [InlineData(true, 2, false)]
+    [InlineData(false, 0, false)] // 地面上车不进入路线飞行
+    public void OnlyConfirmedBoardContinuesIntoRequestedRouteFlight(bool requested, int outcome, bool expected) =>
+        Assert.Equal(expected, new MavuikaBoardResult(6, (MavuikaBoardOutcome)outcome, true).ContinueIntoRouteFlight(requested));
+
+    [Fact]
+    public async Task RouteFlightOwnsOrdinarySpaceUntilTheCurrentActionEnds()
+    {
+        using var route = new CancellationTokenSource();
+        var point = new PathExecutor.TeapotHurryOnState { RelayManaged = true, MavuikaRouteFlightOwned = true };
+        point.SoloAction = Task.Delay(Timeout.Infinite, point.RelayToken(route.Token));
+        Assert.True(point.MavuikaRouteFlightBusy);
+        Assert.False(point.CanTransferStartup); // 计划飞行捕获当前路点，不可跨点迁移
+        await point.StopRelayActionAsync(route.Token);
+        Assert.False(point.MavuikaRouteFlightBusy);
+        Assert.False(point.MavuikaRouteFlightOwned);
+        Assert.True(point.SoloAction.IsCompletedSuccessfully);
+        Assert.False(route.IsCancellationRequested);
+    }
+
+    [Theory]
+    [InlineData(195, 4500)] // 狗粮首个飞行点旧日志
+    [InlineData(82, 900)]
+    [InlineData(60, 80)]
+    [InlineData(50, 0)]
+    [InlineData(221, 5900)]
+    public void RouteFlightPreservesOriginalDistanceTiming(double distance, int milliseconds) =>
+        Assert.Equal(milliseconds, MwkFlyJumpDecisions.RouteFlightTime(distance));
+
+    [Theory]
+    [InlineData(76.4, 65.1, 500)]
+    [InlineData(126.4, 96.5, 2400)]
+    [InlineData(92.9, 69.9, 900)]
+    [InlineData(87.8, 61.1, 900)]
+    [InlineData(81.2, 57.6, 900)]
+    [InlineData(67.6, 52.8, 270)]
+    [InlineData(136, 108.2, 2400)]
+    [InlineData(70.1, 56.9, 500)]
+    [InlineData(154.3, 130.1, 3500)]
+    [InlineData(81.7, 61.1, 900)]
+    [InlineData(87.2, 72.5, 900)]
+    public void SmallMonsterFlyPointKeepsStartupTimingAfterBoarding(double initial, double afterBoarding, int expected)
+    {
+        var point = new PathExecutor.TeapotHurryOnState { RelayManaged = true };
+        point.TravelDistance.Publish(initial, 1000, true);
+        int planned = point.PlanMavuikaRouteFlight(initial, requested: true, owned: true);
+        point.TravelDistance.Publish(afterBoarding, 2500, true);
+        Assert.True(point.TravelDistance.TryRead(2500, 10, out var latest, out _));
+        Assert.Equal(expected, planned);
+        Assert.True(planned > MwkFlyJumpDecisions.RouteFlightTime(latest!.Distance));
+        Assert.True(point.MavuikaRouteFlightOwned);
+    }
+
+    [Fact]
+    public void FlightPlanDoesNotAuthorizeUnsafeTakeoffOrClaimGroundJump()
+    {
+        var point = new PathExecutor.TeapotHurryOnState { RelayManaged = true };
+        Assert.Equal(0, point.PlanMavuikaRouteFlight(126.4, requested: false, owned: true));
+        Assert.False(point.MavuikaRouteFlightOwned);
+        Assert.Equal(2400, point.PlanMavuikaRouteFlight(126.4, requested: true, owned: true));
+        point.TravelDistance.Publish(6, 1000, true);
+        Assert.False(point.TravelDistance.TryRead(1000, 6, out _, out _));
+        point.TravelDistance.Publish(10, 1100, true);
+        Assert.False(point.TravelDistance.TryRead(1100, 10, out _, out _));
+        point.TravelDistance.Publish(90, 1200, true);
+        Assert.False(point.TravelDistance.TryRead(1501, 10, out _, out _));
+    }
+
+    [Theory]
+    [InlineData("提前到点")]
+    [InlineData("接近节点")]
+    public async Task FlightStopReasonIsVisibleDuringCancellationOnly(string reason)
+    {
+        using var route = new CancellationTokenSource();
+        var point = new PathExecutor.TeapotHurryOnState { RelayManaged = true };
+        int planned = point.PlanMavuikaRouteFlight(126.4, requested: true, owned: true);
+        var token = point.RelayToken(route.Token);
+        string? observed = null;
+        async Task WaitForFlightAsync()
+        {
+            try { await Task.Delay(planned, token); }
+            finally { observed = point.FlightStopReason; }
+        }
+        point.SoloAction = WaitForFlightAsync();
+        await point.StopRelayActionAsync(route.Token, flightStopReason: reason);
+        Assert.Equal(reason, observed);
+        Assert.Null(point.FlightStopReason);
+        Assert.False(point.MavuikaRouteFlightBusy);
+        Assert.False(route.IsCancellationRequested);
+    }
+
+    [Fact]
+    public async Task StopDuringFixedSequencePreventsFurtherE()
+    {
+        long tick = 0;
+        int presses = 0;
+        using var stop = new CancellationTokenSource();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await TeapotMavuikaRideState.RunBoardSequenceAsync(TeapotMavuikaIcon.SkillReady,
+                _ => { presses++; return true; }, () => Task.FromResult(TeapotMavuikaIcon.Unknown), ms =>
+                {
+                    tick += ms;
+                    stop.Cancel();
+                    stop.Token.ThrowIfCancellationRequested();
+                    return Task.CompletedTask;
+                }, () => tick));
+        Assert.Equal(1, presses);
+    }
+
+    [Fact]
+    public void BoardPressProtectionSurvivesCancelledPointActionUntilConfirmationWindowExpires()
+    {
+        var ride = new TeapotMavuikaRideState();
+        Assert.False(ride.AwaitingBoardConfirmation(1000));
+        ride.MarkBoardPressed(1000);
+        Assert.True(ride.AwaitingBoardConfirmation(1100));
+        ride.Observe(TeapotMavuikaIcon.Unknown, 1200);
+        Assert.True(ride.AwaitingBoardConfirmation(2999));
+        Assert.False(ride.AwaitingBoardConfirmation(3000));
+        ride.MarkBoardPressed(4000);
+        Assert.True(ride.AwaitingBoardConfirmation(4100));
+        Assert.True(ride.Observe(TeapotMavuikaIcon.Riding, 4200));
+        Assert.False(ride.AwaitingBoardConfirmation(4200)); // 已确认实际在车上，允许必要的路线退出
+        ride.MarkBoardPressed(5000);
+        ride.Reset(); // 实际角色/战斗变化，旧上车证据不得泄漏
+        Assert.False(ride.AwaitingBoardConfirmation(5100));
+    }
+
+    [Fact]
+    public void MavuikaRideSurvivesBriefLossAndRepeatedFramesAndRequiresStableExit()
+    {
+        var ride = new TeapotMavuikaRideState();
+        Assert.True(ride.Observe(TeapotMavuikaIcon.Riding, 1000));
+        Assert.True(ride.Observe(TeapotMavuikaIcon.Unknown, 1100));
+        Assert.True(ride.Observe(TeapotMavuikaIcon.Unknown, 1200));
+        Assert.True(ride.Observe(TeapotMavuikaIcon.Unknown, 1300));
+        Assert.True(ride.Observe(TeapotMavuikaIcon.Unknown, 1300)); // 同一帧重复读取不计数
+        Assert.False(ride.CanProbeCooldown);
+        Assert.True(ride.Observe(TeapotMavuikaIcon.Riding, 1400)); // 复现日志中 0.3 秒恢复
+        Assert.False(ride.Missing);
+        Assert.True(ride.Observe(TeapotMavuikaIcon.Boardable, 1500));
+        Assert.True(ride.Observe(TeapotMavuikaIcon.Boardable, 1800));
+        Assert.False(ride.Observe(TeapotMavuikaIcon.Boardable, 2000));
+        ride.Reset();
+        Assert.False(ride.Active);
+    }
+
+    [Fact]
+    public void MavuikaRideRequiresSustainedCooldownWhiteBlocksAndDiscardsOnRecovery()
+    {
+        var ride = new TeapotMavuikaRideState();
+        ride.Observe(TeapotMavuikaIcon.Riding, 1000);
+        ride.Observe(TeapotMavuikaIcon.Unknown, 1100);
+        ride.Observe(TeapotMavuikaIcon.Cooldown, 1300);
+        Assert.False(ride.ConfirmCooldown(true, 1300)); // 失识宽限未结束
+        ride.Observe(TeapotMavuikaIcon.Cooldown, 1600);
+        Assert.True(ride.CanProbeCooldown);
+        Assert.False(ride.ConfirmCooldown(true, 1600));
+        Assert.False(ride.ConfirmCooldown(true, 1600)); // 同一原始帧只算一次
+        Assert.True(ride.Observe(TeapotMavuikaIcon.Riding, 1700));
+        ride.Observe(TeapotMavuikaIcon.Unknown, 1800);
+        ride.Observe(TeapotMavuikaIcon.Cooldown, 2000);
+        ride.Observe(TeapotMavuikaIcon.Cooldown, 2300);
+        Assert.False(ride.ConfirmCooldown(true, 2300));
+        ride.Observe(TeapotMavuikaIcon.Unknown, 2400);
+        Assert.False(ride.ConfirmCooldown(false, 2400)); // 孤立白块不能确认退出
+        ride.Observe(TeapotMavuikaIcon.Cooldown, 2500);
+        Assert.False(ride.ConfirmCooldown(true, 2500));
+        ride.Observe(TeapotMavuikaIcon.Cooldown, 2800);
+        Assert.False(ride.ConfirmCooldown(true, 2800));
+        ride.Observe(TeapotMavuikaIcon.Cooldown, 3000);
+        Assert.True(ride.ConfirmCooldown(true, 3000));
+        Assert.False(ride.Active);
+    }
+
+    [Theory]
+    [InlineData(true, 45, 0, 10)]
+    [InlineData(true, 90, 40, 40)]
+    [InlineData(false, 45, 0, 45)]
+    [InlineData(false, 20, 40, 20)]
+    public void RidingAccelerationUsesRouteBrakingInsteadOfStartupDistance(bool riding, int startup, double approach, double expected) =>
+        Assert.Equal(expected, TeapotRelayDecisions.MavuikaMovementMinimum(riding, startup, approach));
+
+    [Theory]
+    [InlineData(56.2, true, 40, 4)] // 实际日志：60启动后56.2，仍应完成四跳
+    [InlineData(30, true, 40, 1)] // 真正的路线制动区才提前停止
+    [InlineData(30, true, 0, 4)] // 兼容直线路段不因低于启动距离停止
+    [InlineData(100, false, 40, 4)] // 短暂失识不拆散既已授权的跳跃序列
+    [InlineData(5, true, 0, 1)]
+    public async Task JumpSequenceOnlyStopsForRealApproachNotStartupThreshold(double nextDistance, bool matched, int approach, int expectedPresses)
     {
         long tick = 1000;
         var distance = new TeapotTravelDistance();
         var presses = new List<int>();
-        distance.Publish(100, tick, true);
+        distance.Publish(60.1, tick, true);
         await MwkFlyJumpDecisions.RunJumpSequenceAsync(press =>
         {
-            if (!distance.TryRead(tick, 45, out _, out _)) return false;
+            if (press == 1 ? !distance.TryRead(tick, 60, out _, out _)
+                : !distance.CanContinueStartedJump(tick, approach, false)) return false;
             presses.Add(press);
             return true;
         }, ms =>
@@ -124,7 +479,8 @@ public class TeapotHurryDistanceTests
             distance.Publish(nextDistance, tick, matched);
             return Task.CompletedTask;
         });
-        Assert.Equal(new[] { 1 }, presses);
+        Assert.Equal(Enumerable.Range(1, expectedPresses), presses);
+        Assert.False(distance.CanContinueStartedJump(tick, approach, true));
     }
 
     [Fact]

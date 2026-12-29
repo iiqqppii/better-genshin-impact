@@ -64,6 +64,7 @@ public sealed partial class RoomOperations
             var senderUid = _roomManager.GetUidByConnectionId(group, ctx.ConnectionId)
                 ?? _roomManager.GetRemoteUidByConnectionId(group, ctx.ConnectionId)
                 ?? throw new InvalidOperationException("batch_identity_required");
+            if (IsChuanSanRoom(group)) throw new InvalidOperationException("hoeing_room_type_chuansan");
             if (quickCommandKey.Length == 0 && IsPotRoom(group))
                 throw new InvalidOperationException("hoeing_room_type_pot");
             if (quickCommandKey.Length == 0 && group.StartsWith("CTRL_", StringComparison.Ordinal))
@@ -222,12 +223,20 @@ public sealed partial class RoomOperations
         var instances = selected.ToDictionary(p => p.PlayerUid, p => p.ClientInstanceId, StringComparer.Ordinal);
         var generation = Interlocked.Increment(ref _nextBatchGeneration);
         if (generation <= 0) throw new InvalidOperationException("batch_generation_exhausted");
+        var supportsRules = selected.All(p => _capabilityLookup?.Supports(p.ConnectionId, Mistletoe.Shared.RoomExecutionRules.Capability) == true);
+        var rules = _controlRoomAuth.FreezeExecutionRules(group[5..], "hoeing", supportsRules);
+        if (rules != null && !supportsRules)
+            throw new InvalidOperationException("本房已设置统一参数，请先更新不支持房间设置的成员助手");
         var batch = new CoordinatedBatchState(generation, uids, DateTime.UtcNow, source, requestId,
             bindings, intentGenerations, instances, useCompletionActions, quickCommandKey, stateContinuation: true,
             priorityRecovery: selected.All(p => _capabilityLookup?.Supports(p.ConnectionId,
                 GatewayProtocol.HoeingPriorityRecoveryCapability) == true), confirmedCompletionActions: actions,
             earlyHoeingCompletion: selected.All(p => _capabilityLookup?.Supports(p.ConnectionId,
-                GatewayProtocol.EarlyHoeingCompletionCapability) == true)) { RequestLookupKey = key };
+                GatewayProtocol.EarlyHoeingCompletionCapability) == true))
+        {
+            RequestLookupKey = key,
+            ExecutionRulesJson = rules == null ? null : System.Text.Json.JsonSerializer.Serialize(rules)
+        };
         // The same lock also guards registration. The old batch can only yield after
         // the new request is fully validated and before any old preparation is allowed.
         if (old is { IsTerminal: false })
@@ -579,6 +588,8 @@ public sealed partial class RoomOperations
             if (wasActive) _roomManager.MarkExhausted(group);
             if (purchaseRoom)
                 ResetPurchaseTargets(group, result);
+            if (ChuanSanBusy(group))
+                ResetChuanSan(group, result, cleanupExecutors);
             if (potRoom && targetUids.Count > 0)
             {
                 StopPotTargets(group, targetUids, "reset:" + resetId, preserveResetId: resetId);

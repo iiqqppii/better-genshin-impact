@@ -9,6 +9,7 @@ using BetterGenshinImpact.Core.Recognition.OCR;
 using BetterGenshinImpact.Core.Recognition.OpenCv;
 using BetterGenshinImpact.Core.Simulator;
 using BetterGenshinImpact.Core.Simulator.Extensions;
+using BetterGenshinImpact.GameTask.AutoFight;
 using BetterGenshinImpact.GameTask.AutoFight.Assets;
 using BetterGenshinImpact.GameTask.AutoFight.Model;
 using BetterGenshinImpact.GameTask.AutoFight.Script;
@@ -36,6 +37,8 @@ public partial class PathExecutor
         public bool ReadyObserved;
         public bool TrialAttempted; // 一次已发出的启动动作；确认失败后先读 CD，而不是每帧试放。
         public readonly VaresaHurryState Varesa = new();
+        public readonly TeapotMavuikaRideState Mavuika = new();
+        public bool MavuikaSkillPressed;
         public bool Active;
         public DateTime LastActiveSeen;
         public int MissingFrames;
@@ -52,6 +55,7 @@ public partial class PathExecutor
         public readonly AvatarActiveCheckContext ActiveCheck = new();
         public readonly TeapotStallJump Stall = new();
         public readonly TeapotCooldownProbe CdProbe = new();
+        public readonly TeapotMavuikaBoardAccess BoardAccess = new();
         public string? LastActive;
         public bool ContinueAtNextPoint;
         public DateTime SwitchAfter;
@@ -69,6 +73,7 @@ public partial class PathExecutor
     {
         _teapotRelay?.CdProbe.Invalidate();
         _teapotSoloStall.Reset();
+        _teapotSoloMavuikaRide.Reset();
         _teapotRelay = null;
         if (PartyConfig.UseNewHurrySystem || string.IsNullOrEmpty(PartyConfig.TeapotHurryOnAvatar)) return;
         var secondary = PartyConfig.TeapotRelayAvatar;
@@ -87,9 +92,11 @@ public partial class PathExecutor
     private void InvalidateTeapotRelayAfterCombat()
     {
         _teapotSoloStall.Reset();
+        _teapotSoloMavuikaRide.Reset();
         if (_teapotRelay is not { } relay) return;
         // 战斗/简易策略可能重新施放 E 或换人。不能让战前就绪缓存覆盖战后的 Avatar CD 记录。
         relay.CdProbe.Invalidate();
+        relay.BoardAccess.Observe(TeapotMavuikaIcon.Unknown, DateTime.UtcNow);
         relay.Records.Clear();
         relay.LastActive = null;
         relay.ContinueAtNextPoint = false;
@@ -127,6 +134,43 @@ public partial class PathExecutor
         return AnastasyaHurryIcon.Classify(pixels);
     }
 
+    private bool ObserveRelayMavuika(TeapotRelayState relay, Avatar avatar, ImageRegion frame, TravelRecord record,
+        TeapotMavuikaIcon icon, long frameTick, double distance)
+    {
+        bool wasActive = record.Mavuika.Active;
+        bool wasMissing = record.Mavuika.Missing;
+        var currentFrame = ContinuousTravelDecisions.FreshArrivalFrame(frameTick, Environment.TickCount64);
+        if (currentFrame)
+        {
+            record.Mavuika.Observe(icon, frameTick);
+            relay.BoardAccess.Observe(icon, DateTime.UtcNow);
+        }
+        if (currentFrame && icon == TeapotMavuikaIcon.Riding)
+        {
+            if (wasMissing) Logger.LogInformation("自动赶路：玛薇卡 恢复摩托状态识别，剩余距离 {Distance:F1}", distance);
+            else if (!record.Active) Logger.LogInformation("自动赶路：玛薇卡 确认摩托赶路，剩余距离 {Distance:F1}", distance);
+            relay.CdProbe.Invalidate();
+            return IsRelayTravelActive(avatar, frame, record, true);
+        }
+        bool endedCd = false;
+        if (record.Mavuika.Active)
+        {
+            if (!wasMissing && record.Mavuika.Missing)
+                Logger.LogDebug("自动赶路：玛薇卡 暂时失识，保持赶路，剩余距离 {Distance:F1}", distance);
+            // 只认当前独立画面的 CD 白色连通块，不在玛薇卡赶路中提交数字 OCR。
+            if (currentFrame) endedCd = record.Mavuika.ConfirmCooldown(icon == TeapotMavuikaIcon.Cooldown, frameTick);
+            if (record.Mavuika.Active)
+            {
+                record.Active = true;
+                return true;
+            }
+        }
+        if (wasActive || record.Active)
+            Logger.LogInformation("自动赶路：玛薇卡 确认离开摩托（{Reason}），剩余距离 {Distance:F1}",
+                endedCd ? "持续 CD 白色连通块" : "稳定可开启/上车图标", distance);
+        return IsRelayTravelActive(avatar, frame, record, false);
+    }
+
     private bool IsRelayTravelActive(Avatar avatar, ImageRegion frame, TravelRecord record, bool? confirmed = null)
     {
         var anastasyaIcon = avatar.Name == TeapotRelayDecisions.Anastasya && confirmed != true
@@ -141,7 +185,8 @@ public partial class PathExecutor
             if (!record.Active)
             {
                 // 包括确认稍晚的成功试放；失败试放不能提前写满 CD。
-                if ((record.TrialAttempted || avatar.Name == "瓦雷莎" && record.Varesa.DashConfirmed) && record.LastCast > avatar.LastSkillTime)
+                if ((record.TrialAttempted && (avatar.Name != "玛薇卡" || record.MavuikaSkillPressed) ||
+                     avatar.Name == "瓦雷莎" && record.Varesa.DashConfirmed) && record.LastCast > avatar.LastSkillTime)
                     avatar.LastSkillTime = record.LastCast;
                 record.TrialAttempted = false;
                 record.ReadyAt = DateTime.MinValue;
@@ -154,7 +199,7 @@ public partial class PathExecutor
             return true;
         }
         // 半透明图标、UI 刷新延迟和夜魂条抖动不能一帧就宣告赶路结束。
-        if (record.Active && (++record.MissingFrames < 3 ||
+        if (avatar.Name != "玛薇卡" && record.Active && (++record.MissingFrames < 3 ||
             avatar.Name == TeapotRelayDecisions.Anastasya && anastasyaIcon == AnastasyaHurryIcon.State.Unknown &&
             now - record.LastActiveSeen < TimeSpan.FromSeconds(2))) return true;
         if (record.Active)
@@ -208,18 +253,37 @@ public partial class PathExecutor
     }
 
     private TravelAvailability ReadRelayAvailability(TeapotRelayState relay, Avatar avatar, ImageRegion frame, TravelRecord record, DateTime now,
-        VaresaCharges? varesaCharges = null)
+        VaresaCharges? varesaCharges = null, TeapotMavuikaIcon mavuikaIcon = TeapotMavuikaIcon.Unknown)
     {
         if (record.Active) return TravelAvailability.Active;
+        if (avatar.Name == "玛薇卡")
+        {
+            // 图标 + CD 白块足以决定当前是否可启动。短暂过渡普通移动复核，超时才允许其他角色接力。
+            if (TeapotMavuikaRideState.CanStart(mavuikaIcon))
+            {
+                record.CdWaitSince = DateTime.MinValue;
+                if (now < record.ProbeAfter) return TravelAvailability.Unknown;
+                record.TrialAttempted = false;
+                record.ReadyObserved = true;
+                record.ReadyAt = DateTime.MinValue;
+                record.BackgroundProbeAfter = DateTime.MinValue;
+                return TravelAvailability.Ready;
+            }
+            if (record.CdWaitSince == default) record.CdWaitSince = now;
+            if (now - record.CdWaitSince < TimeSpan.FromSeconds(2)) return TravelAvailability.CheckingCooldown;
+            record.TrialAttempted = false;
+            record.ReadyObserved = false;
+            record.BackgroundProbeAfter = now.AddSeconds(2);
+            return mavuikaIcon == TeapotMavuikaIcon.Cooldown ? TravelAvailability.Cooling : TravelAvailability.Unavailable;
+        }
         if (avatar.LastSkillTime > record.CdObservedAt && record.LiveCdChecked)
         {
             ResetLiveCd(record);
             relay.CdProbe.Invalidate();
         }
-        // 摩托上车/续技能图标、瓦雷莎余下的充能优先于 CD 数字。复用当前帧，不再截图或 OCR。
+        // 瓦雷莎余下的充能优先于 CD 数字。复用当前帧，不再截图或 OCR。
         if (avatar.Name == "瓦雷莎") varesaCharges ??= ReadTeapotVaresaCharges(frame);
-        bool specialReady = avatar.Name == "玛薇卡" && GetMavikaESkillIconState(frame) is 1 or 2 ||
-                            avatar.Name == "瓦雷莎" && varesaCharges is { BothKnown: true, ReadyCount: > 0 };
+        bool specialReady = avatar.Name == "瓦雷莎" && varesaCharges is { BothKnown: true, ReadyCount: > 0 };
         if (avatar.Name == "瓦雷莎" && specialReady && record.TrialAttempted && record.Varesa.CanRetry(varesaCharges!.Value))
         {
             // 本次 E 未消耗任何已确认亮点，失败确认后允许短防抖重试，不因数值CD而挡住真实可用充能。
@@ -333,7 +397,7 @@ public partial class PathExecutor
         return TravelAvailability.CheckingCooldown;
     }
 
-    private static TravelAvailability BackgroundAvailability(Avatar avatar, TravelRecord record, DateTime now)
+    private static TravelAvailability BackgroundAvailability(TeapotRelayState relay, Avatar avatar, TravelRecord record, DateTime now)
     {
         if (now < record.ProbeAfter || now < record.BackgroundProbeAfter) return TravelAvailability.Unavailable;
         // 战斗后最新角色记录的优先级高于旧赶路就绪缓存。瓦雷莎单次 CD 不代表两个充能都耗尽。
@@ -342,8 +406,28 @@ public partial class PathExecutor
         var trusted = useBattleCd ? avatar.GetSkillCdSecondsV2() : null;
         var fallback = useBattleCd && trusted == null ? avatar.GetSkillCdSeconds() : 0;
         var tracked = multiCharge ? null : ESkillCdTracker.GetLatestObservation(avatar.Name);
-        return TeapotRelayDecisions.BackgroundCooldown(multiCharge, now, record.ReadyAt, record.ReadyObserved,
+        var skill = TeapotRelayDecisions.BackgroundCooldown(multiCharge, now, record.ReadyAt, record.ReadyObserved,
             record.CdObservedAt, avatar.LastSkillTime, trusted, fallback, tracked?.ObservedAt ?? default, tracked?.ReadyAt ?? default);
+        return avatar.Name == "玛薇卡" ? relay.BoardAccess.Background(skill, now, avatar.LastSkillTime) : skill;
+    }
+
+    // 普通地面切换只发一次角色键。主循环继续定位和转向，下一张独立画面确认身份后才允许技能输入。
+    private void BeginGroundSwitch(Avatar target, TeapotRelayState relay, TeapotHurryOnState point, long frameTick)
+    {
+        ct.ThrowIfCancellationRequested();
+        InputHub.Foreground.SimulateAction(GIActions.SprintMouse, KeyType.KeyUp);
+        InputHub.Foreground.SimulateAction(GIActions.ElementalSkill, KeyType.KeyUp);
+        target.CombatScenes.UpdateTrySwitchTarget(target.Index);
+        InputHub.Foreground.SimulateAction(target.Index switch
+        {
+            1 => GIActions.SwitchMember1, 2 => GIActions.SwitchMember2,
+            3 => GIActions.SwitchMember3, 4 => GIActions.SwitchMember4,
+            5 => GIActions.SwitchMember5, _ => throw new InvalidOperationException("无效的队伍角色索引")
+        });
+        point.PendingGroundSwitch = target;
+        point.SwitchFrameTick = frameTick;
+        point.SuppressOrdinarySprint();
+        relay.SwitchAfter = DateTime.UtcNow.AddSeconds(1);
     }
 
     private async Task<bool> SwitchRelayAvatarAsync(Avatar target, TeapotRelayState relay, TeapotHurryOnState point)
@@ -351,11 +435,15 @@ public partial class PathExecutor
         await point.StopRelayActionAsync(ct);
         InputHub.ReleaseAll();
         var previous = relay.LastActive;
+        int previousEatCount = PathingConditionConfig.AutoEatCount;
         var switched = target.TrySwitch(3, needLog: false);
         await Delay(100, ct);
         relay.SwitchAfter = DateTime.UtcNow.AddSeconds(1);
         using var frame = CaptureToRectArea();
-        if (!switched || !Bv.IsInMainUi(frame) || target.CombatScenes.GetActiveAvatarIndex(frame, relay.ActiveCheck) != target.Index)
+        bool targetConfirmed = Bv.IsInMainUi(frame) && target.CombatScenes.GetActiveAvatarIndex(frame, relay.ActiveCheck) == target.Index;
+        if (!switched || !targetConfirmed)
+            targetConfirmed = await RecoverFailedTravelReviveAsync(target, previousEatCount, targetConfirmed, frame);
+        if (!targetConfirmed)
         {
             relay.Record(target.Name).ProbeAfter = DateTime.UtcNow.AddSeconds(3);
             Logger.LogInformation("自动赶路：接力切换 {Name} 未确认，普通移动后再试", target.Name);
@@ -365,12 +453,15 @@ public partial class PathExecutor
         {
             var previousRecord = relay.Record(previous);
             previousRecord.Active = false;
+            previousRecord.Mavuika.Reset();
             previousRecord.SprintStarted = false;
             previousRecord.LastAnastasyaSprintTick = null;
             if (previous == "瓦雷莎") previousRecord.Varesa.Reset();
             ResetLiveCd(previousRecord);
         }
         var targetRecord = relay.Record(target.Name);
+        targetRecord.Mavuika.Reset();
+        if (target.Name == "玛薇卡") targetRecord.Active = false;
         ResetLiveCd(targetRecord);
         targetRecord.TrialAttempted = false;
         if (target.Name == "瓦雷莎") ResetVaresaTravel(targetRecord);
@@ -485,7 +576,7 @@ public partial class PathExecutor
     // true：已切人/按技能，主循环下一帧重新定位；false：照常继续导航与移动。
     private async Task<bool> ExecuteTeapotRelayAsync(TeapotRelayState relay, TeapotHurryOnState point,
         WaypointForTrack waypoint, Waypoint? next, double? nextDistance, double distance, Point2f position,
-        ImageRegion frame, int num, bool yellowBlood, string originalMove, bool freshPosition)
+        ImageRegion frame, int num, bool yellowBlood, string originalMove, bool freshPosition, long frameTick)
     {
         ct.ThrowIfCancellationRequested();
         freshPosition &= point.TravelDistance.TryRead(Environment.TickCount64, -1, out _, out _);
@@ -498,6 +589,27 @@ public partial class PathExecutor
         }
         var candidates = ResolveRelayCandidates(relay);
         var activeIndex = _combatScenes.GetActiveAvatarIndex(frame, relay.ActiveCheck);
+        if (point.PendingGroundSwitch is { } pendingTarget)
+        {
+            if (!freshPosition || !ContinuousForwardFrameSafe(frame) || activeIndex < 1 || activeIndex > _combatScenes.AvatarCount)
+            {
+                point.PendingGroundSwitch = null;
+                relay.Record(pendingTarget.Name).ProbeAfter = DateTime.UtcNow.AddSeconds(3);
+                StopUntrustedMovement();
+                return true;
+            }
+            if (frameTick <= point.SwitchFrameTick || activeIndex != pendingTarget.Index && frameTick - point.SwitchFrameTick < 600)
+                return false;
+            point.PendingGroundSwitch = null;
+            if (activeIndex != pendingTarget.Index)
+            {
+                relay.Record(pendingTarget.Name).ProbeAfter = DateTime.UtcNow.AddSeconds(3);
+                point.RestoreOrdinarySprint();
+                Logger.LogInformation("自动赶路：接力切换 {Name} 未确认，普通移动后再试", pendingTarget.Name);
+                return false;
+            }
+            Logger.LogInformation("自动赶路：接力 {From} → {To}", relay.LastActive ?? "普通移动", pendingTarget.Name);
+        }
         if (activeIndex < 1 || activeIndex > _combatScenes.AvatarCount)
         {
             await point.StopRelayActionAsync(ct);
@@ -515,11 +627,15 @@ public partial class PathExecutor
         bool eligible = !CannotUseHurryConfirm(frame) && !SwimmingConfirm(frame);
         bool canSwitch = motion == MotionStatus.Normal && eligible;
         var turnTooSharp = RelayTurnTooSharp(waypoint, next, current.Name);
-        bool Approaches(string name) => TeapotRelayDecisions.Approaching(PartyConfig.TravelMode, waypoint, next,
-            nextDistance, distance, PartyConfig.GetTeapotDistance(name), RelayTurnTooSharp(waypoint, next, name));
-        // 当前角色距离不足不能拦住另一个仍符合启动距离的角色。全部进入接近区或实际技能
-        // 已确认且需要制动时才锁存；未确认的启动动作可单独取消，其他候选仍可继续。
-        point.RelayApproaching |= freshPosition && candidates.Length > 0 && candidates.All(Approaches);
+        bool groundMove = TeapotRelayDecisions.GroundTravel(originalMove);
+        double StartupDistance(string name) => groundMove ? GroundPlan(point, waypoint, next, nextDistance, name).StartDistance
+            : PartyConfig.GetTeapotDistance(name);
+        bool Approaches(string name) => groundMove
+            ? GroundPlan(point, waypoint, next, nextDistance, name).NeedsExit(distance)
+            : TeapotRelayDecisions.Approaching(PartyConfig.TravelMode, waypoint, next, nextDistance, distance,
+                name, PartyConfig.GetTeapotDistance(name), RelayTurnTooSharp(waypoint, next, name));
+        // 普通移动可以直接到点。只有已启动的技能需要收尾，不能因为候选都太近而切回行走位。
+        point.RelayApproaching |= !groundMove && freshPosition && candidates.Length > 0 && candidates.All(Approaches);
         if (relay.LastActive != current.Name)
         {
             bool pending = !point.SoloAction.IsCompleted;
@@ -530,11 +646,14 @@ public partial class PathExecutor
             {
                 var old = relay.Record(relay.LastActive);
                 old.Active = old.SprintStarted = old.ReadyObserved = false;
+                old.Mavuika.Reset();
                 old.LastAnastasyaSprintTick = null;
                 if (relay.LastActive == "瓦雷莎") old.Varesa.Reset();
                 ResetLiveCd(old);
             }
             var currentRecord = relay.Record(current.Name);
+            currentRecord.Mavuika.Reset();
+            if (current.Name == "玛薇卡") currentRecord.Active = false;
             ResetLiveCd(currentRecord);
             currentRecord.TrialAttempted = false;
             if (current.Name == "瓦雷莎") ResetVaresaTravel(currentRecord);
@@ -550,6 +669,12 @@ public partial class PathExecutor
         VaresaCharges? varesaCharges = null;
         bool varesaBar = false;
         bool? confirmedTravel = null;
+        var mavuikaIcon = active?.Name == "玛薇卡" && point.SoloAction.IsCompleted
+            ? ReadTeapotMavuikaIcon(frame) : TeapotMavuikaIcon.Unknown;
+        if (active?.Name == "玛薇卡" && point.SoloAction.IsCompleted && (mavuikaIcon != TeapotMavuikaIcon.Riding ||
+                relay.Record(active.Name).Mavuika.AwaitingBoardConfirmation(Environment.TickCount64)) &&
+            await AutoFightSkill.ReadActiveAvatarSkillAsync(Logger, active, false, 1, ct, frame))
+            mavuikaIcon = TeapotMavuikaIcon.Cooldown;
         if (active != null && groundRoute && point.SoloAction.IsCompleted && !point.RelayStartupActionOwned)
         {
             if (active.Name == "瓦雷莎")
@@ -559,29 +684,27 @@ public partial class PathExecutor
                 varesaBar = VaresaBarVisible(frame);
                 confirmedTravel = relay.Record(active.Name).Varesa.Observe(varesaCharges.Value, varesaBar, Environment.TickCount64);
             }
-            else confirmedTravel = IsTeapotTravelActiveByFrame(active, frame);
+            else confirmedTravel = active.Name == "玛薇卡" ? mavuikaIcon == TeapotMavuikaIcon.Riding : IsTeapotTravelActiveByFrame(active, frame);
         }
         if (await HandleTeapotStallAsync(relay.Stall, point, waypoint, originalMove, position, distance,
-                freshPosition, groundTravel, groundRoute, active, frame, confirmedTravel, () =>
-                {
-                    if (active == null) return;
-                    var record = relay.Record(active.Name);
-                    record.ProbeAfter = now.AddSeconds(2);
-                    record.SprintStarted = false;
-                    if (active.Name == "瓦雷莎") ResetVaresaTravel(record);
-                    ResetLiveCd(record);
-                })) return false; // 只跳过技能动作，仍执行当前帧的定位/到达/转向及下帧采样。
+                freshPosition, groundTravel, groundRoute, active, frame, frameTick, confirmedTravel))
+        {
+            // 保留原有的接力试放间隔，实际技能记录由停车确认成功后统一清理。
+            if (point.StallExit != null && active != null) relay.Record(active.Name).ProbeAfter = now.AddSeconds(2);
+            return false;
+        }
 
         // 四个接力角色的受控动作未结束时允许定位、视角调整，但禁止切换或启动第二个动作。
         if (!point.SoloAction.IsCompleted)
         {
             // 新技能本身可能改变运动图标（如希诺宁滑轮），不能把这种已确认的赶路态当成失常而中断确认。
             // 单次位置短暂回退也不抢松 E；实际失去定位/打开地图已有主流程提前收回动作的保护。
-            if (!point.RelayApproaching && (!freshPosition || active == null || !Approaches(active.Name)) && eligible && (!point.RelayStartupActionOwned ||
+            bool approaching = point.RelayApproaching || freshPosition && active != null && Approaches(active.Name);
+            if (!approaching && eligible && (!point.RelayStartupActionOwned ||
                 groundRoute && (canSwitch || active != null && (active.Name == "瓦雷莎"
                     ? VaresaBarVisible(frame) // 只允许短暂确认过程继续；夜魂条本身仍不能晋升 Active。
                     : IsTeapotTravelActiveByFrame(active, frame))))) return false;
-            await point.StopRelayActionAsync(ct);
+            await point.StopRelayActionAsync(ct, flightStopReason: approaching ? "接近节点" : null);
             await Delay(100, ct);
             return true;
         }
@@ -594,20 +717,38 @@ public partial class PathExecutor
             return true;
         }
         await point.SoloAction; // 子任务异常必须由路线主流程处理。
+        var mavuikaStartup = point.MavuikaStartupResult;
+        point.MavuikaStartupResult = null;
+        if (active?.Name == "玛薇卡" && mavuikaStartup is { } result)
+        {
+            var record = relay.Record(active.Name);
+            record.TrialAttempted = result.Presses > 0;
+            record.MavuikaSkillPressed = result.SkillPressSent;
+            if (record.TrialAttempted) record.LastCast = point.MavuikaFirstPressAt;
+            if (result.Outcome != MavuikaBoardOutcome.Confirmed)
+            {
+                record.ProbeAfter = now.AddMilliseconds(result.Presses > 0 ? 1000 : 500);
+                record.BackgroundProbeAfter = now.AddSeconds(2);
+                record.CdWaitSince = now;
+            }
+        }
         if (point.MavuikaActivationObserved)
         {
             point.MavuikaActivationObserved = false;
             if (active?.Name == "玛薇卡")
             {
                 var record = relay.Record(active.Name);
+                record.Mavuika.Observe(TeapotMavuikaIcon.Riding, point.MavuikaActivationTick);
+                record.LastActiveSeen = DateTime.UtcNow;
+                relay.CdProbe.Invalidate();
                 if (record.TrialAttempted)
                 {
-                    // 跳飞子任务内可能已确认上车、随后又结束；不能消费上车前的并行 OCR。
-                    if (record.LastCast > active.LastSkillTime) active.LastSkillTime = record.LastCast;
+                    // 已有战技的上车 E 不重记战技施放时间；只有本轮真正发过第一段战技 E 才更新。
+                    if (record.MavuikaSkillPressed && record.LastCast > active.LastSkillTime)
+                        active.LastSkillTime = record.LastCast;
                     record.TrialAttempted = false;
                     record.ReadyAt = DateTime.MinValue;
                     ResetLiveCd(record);
-                    relay.CdProbe.Invalidate();
                 }
             }
         }
@@ -618,9 +759,10 @@ public partial class PathExecutor
             return false;
         }
 
-        bool travelActive = active != null && IsRelayTravelActive(active, frame, relay.Record(active.Name),
-            groundRoute ? confirmedTravel : null);
-        if (travelActive) relay.CdProbe.Invalidate(); // 特殊赶路态本身已有效，不再使用旧 CD 截图。
+        bool travelActive = active != null && (active.Name == "玛薇卡"
+            ? ObserveRelayMavuika(relay, active, frame, relay.Record(active.Name), mavuikaIcon, frameTick, distance)
+            : IsRelayTravelActive(active, frame, relay.Record(active.Name), groundRoute ? confirmedTravel : null));
+        if (travelActive && active?.Name != "玛薇卡") relay.CdProbe.Invalidate(); // 玛薇卡失识期间允许实际 CD 复核。
         bool incompatibleActive = travelActive && active != null && !TeapotRelayDecisions.CanTravel(active.Name, originalMove, _MwkFly);
 
         point.RelayApproaching |= freshPosition && travelActive && active != null && Approaches(active.Name);
@@ -667,15 +809,20 @@ public partial class PathExecutor
             if (active.Name == "玛薇卡" && motion == MotionStatus.Fly && originalMove != MoveModeEnum.Fly.Code && now >= activeRecord.ProbeAfter)
             {
                 activeRecord.ProbeAfter = now.AddSeconds(1);
+                Logger.LogInformation("自动赶路：玛薇卡 接近或路段不兼容，剩余距离 {Distance:F1}，尝试落地", distance);
                 InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
                 await Delay(300, ct);
                 return true;
             }
-            if ((active.Name is "玛薇卡" or "希诺宁" || active.Name == TeapotRelayDecisions.Anastasya &&
+            if ((active.Name == "玛薇卡" && mavuikaIcon == TeapotMavuikaIcon.Riding &&
+                    ContinuousTravelDecisions.FreshArrivalFrame(frameTick, Environment.TickCount64) ||
+                active.Name == "希诺宁" || active.Name == TeapotRelayDecisions.Anastasya &&
                 (incompatibleActive || next?.MoveMode == MoveModeEnum.Climb.Code) && ReadAnastasyaIcon(frame) == AnastasyaHurryIcon.State.TravelIcon)
                 && canSwitch && now >= activeRecord.ProbeAfter)
             {
                 activeRecord.ProbeAfter = now.AddSeconds(1);
+                Logger.LogInformation("自动赶路：{Name} {Reason}，剩余距离 {Distance:F1}，主动按 E 退出赶路",
+                    active.Name, incompatibleActive ? "路段不兼容" : turnTooSharp ? "急转弯" : "接近节点", distance);
                 InputHub.Foreground.SimulateAction(GIActions.ElementalSkill);
                 await Delay(200, ct);
                 return true;
@@ -714,7 +861,7 @@ public partial class PathExecutor
                     ReadAnastasyaIcon(frame) == AnastasyaHurryIcon.State.TravelIcon &&
                     point.TravelDistance.TryRead(Environment.TickCount64,
                         TeapotRelayDecisions.CanContinue(PartyConfig.TravelMode, waypoint, next, nextDistance) && !turnTooSharp
-                            ? -1 : PartyConfig.GetTeapotDistance(active.Name), out _, out _))
+                            ? -1 : TeapotRelayDecisions.ApproachDistance(PartyConfig.TravelMode, active.Name), out _, out _))
                 {
                     InputHub.Foreground.SimulateAction(GIActions.SprintMouse);
                     r.LastAnastasyaSprintTick = Environment.TickCount64;
@@ -722,26 +869,34 @@ public partial class PathExecutor
                     return true;
                 }
             }
-            if (active.Name == "玛薇卡" && freshPosition && distance > PartyConfig.GetTeapotDistance(active.Name))
+            if (active.Name == "玛薇卡" && freshPosition && (mavuikaIcon == TeapotMavuikaIcon.Riding ||
+                    point.MwktiaoIn || originalMove == MoveModeEnum.Fly.Code && _MwkFly))
             {
                 point.HurryOnLogo = true;
+                // 计划飞行仍由原飞行像素/起落逻辑收尾，暂时失识也不会补按上车 E。
                 await ExecuteTeapotHurryOnAsync(waypoint, next, nextDistance, distance, active, frame, num,
-                    false, false, true, "", point);
+                    false, false, true, "", point, mavuikaRideProtected: true, observedMavuika: mavuikaIcon,
+                    mavuikaRideState: relay.Record(active.Name).Mavuika);
             }
             else if (active.Name == "瓦雷莎") relay.Record(active.Name).SprintStarted = true;
             return false;
         }
         if (!canSwitch || !freshPosition) return false;
+        if (active?.Name == "玛薇卡" && relay.Record(active.Name) is { } pendingMavuika &&
+            (pendingMavuika.Mavuika.AwaitingBoardConfirmation(Environment.TickCount64) ||
+             TeapotRelayDecisions.AwaitingMavuikaStart(pendingMavuika.TrialAttempted, pendingMavuika.LastCast, now)))
+            return false; // 保留启动确认时间，即使已跑过启动距离；普通移动不等待 OCR。
         // 冷却候选只在需要时检查前台图标；切到后台角色前用各自记录跳过仍在冷却者。
         var possible = TeapotRelayDecisions.StartupCandidates(relay.Primary, relay.Secondary,
             candidates, distance, PartyConfig.GetTeapotDistance,
-            name => TeapotRelayDecisions.CanTravel(name, originalMove, _MwkFly) && !Approaches(name));
+            name => TeapotRelayDecisions.CanTravel(name, originalMove, _MwkFly) && distance > StartupDistance(name) && !Approaches(name));
         TravelAvailability Availability(string name)
         {
             var avatar = _combatScenes.SelectAvatar(name);
             if (avatar == null) return TravelAvailability.Unavailable;
             var record = relay.Record(name);
-            return avatar.Index == activeIndex ? ReadRelayAvailability(relay, avatar, frame, record, now, varesaCharges) : BackgroundAvailability(avatar, record, now);
+            return avatar.Index == activeIndex ? ReadRelayAvailability(relay, avatar, frame, record, now, varesaCharges, mavuikaIcon)
+                : BackgroundAvailability(relay, avatar, record, now);
         }
         // 单帧只探测一次，避免 Choose 的多次筛选重复 OCR。
         var statuses = possible.ToDictionary(name => name, Availability);
@@ -749,10 +904,25 @@ public partial class PathExecutor
         if (chosen == null) return false;
         var target = _combatScenes.SelectAvatar(chosen);
         if (target == null || !TryTravelDistance(point, chosen, "接力启动/切人", distance,
-                PartyConfig.GetTeapotDistance(chosen), out _)) return false;
+                StartupDistance(chosen), out _)) return false;
         if (target.Index != activeIndex)
         {
             if (now < relay.SwitchAfter) return false;
+            // 切人也要留出路程，避免刚切完就进入退出区。仅普通直行、已持 W 时沿用前进输入。
+            if (groundMove && !point.TravelDistance.TryRead(Environment.TickCount64, StartupDistance(chosen) + 25, out _, out _))
+                return false;
+            if (chosen == "玛薇卡")
+            {
+                relay.BoardAccess.ConsumeForSwitch(target.LastSkillTime);
+                if (statuses[chosen] is TravelAvailability.Reboard or TravelAvailability.CheckBoard)
+                    Logger.LogDebug("自动赶路：玛薇卡 {Reason}，切回后复核上车图标，剩余距离 {Distance:F1}",
+                        statuses[chosen] == TravelAvailability.Reboard ? "近期可上车" : "战技冷却中待核实", distance);
+            }
+            if (groundMove && !turnTooSharp && point.ContinuousGroundMovement && ForwardKeyDown() && ContinuousForwardFrameSafe(frame))
+            {
+                BeginGroundSwitch(target, relay, point, frameTick);
+                return false;
+            }
             await SwitchRelayAvatarAsync(target, relay, point);
             return true;
         }
@@ -767,17 +937,19 @@ public partial class PathExecutor
             StartRelayCdProbe(relay, target, frame, now); // 同一出战位已有未完成的读屏时直接复用，不等待也不排队。
         else
             relay.CdProbe.Invalidate();
-        if (!point.TravelDistance.TryRead(Environment.TickCount64, PartyConfig.GetTeapotDistance(chosen), out _, out _))
+        if (!point.TravelDistance.TryRead(Environment.TickCount64, StartupDistance(chosen), out _, out _))
             return false;
         if (chosen == "玛薇卡")
         {
+            relay.BoardAccess.Observe(TeapotMavuikaIcon.Unknown, now);
             targetRecord.TrialAttempted = true;
+            targetRecord.MavuikaSkillPressed = false;
             targetRecord.LastCast = DateTime.UtcNow;
             targetRecord.ProbeAfter = targetRecord.LastCast.AddSeconds(1);
             point.HurryOnLogo = true;
             var previousAction = point.SoloAction;
             await ExecuteTeapotHurryOnAsync(waypoint, next, nextDistance, distance, target, frame, num,
-                false, false, true, "", point);
+                false, false, true, "", point, observedMavuika: mavuikaIcon, mavuikaRideState: targetRecord.Mavuika);
             if (ReferenceEquals(previousAction, point.SoloAction)) targetRecord.TrialAttempted = false;
             return false;
         }

@@ -720,6 +720,13 @@ public partial class SignalRClient : IAsyncDisposable
                     if (!_isRemote && IsControlRoomReady && env.RoomCode == _roomCode)
                         ReceiveUuRequest(env);
                     break;
+                case "execution.settings.changed":
+                    if (IsControlRoomReady && env.GetString("roomCode") == _roomCode) MemberSettingsReceived?.Invoke(env);
+                    break;
+                case "execution.member.requested":
+                case "execution.member.result":
+                    if (IsControlRoomReady && env.RoomCode == _roomCode) MemberSettingsReceived?.Invoke(env);
+                    break;
                 case "bgi.update.requested":
                     if (!_isRemote && IsControlRoomReady && env.RoomCode == _roomCode)
                         OnRoomBgiUpdateRequested?.Invoke(env);
@@ -1119,6 +1126,18 @@ public partial class SignalRClient : IAsyncDisposable
             // 仅记一条日志不再 throw；调用方 ReportStatusAsync 已有 catch 兜底，但门控+不 throw 可避免日志风暴。
             OnLog?.Invoke($"[房间状态] 本机向控制房间上报状态时未获确认；其他成员看到的状态可能尚未更新：{ex.Message}");
         }
+    }
+
+    internal bool SupportsChuanSan => _gateway?.ServerCapabilities.Contains(Mistletoe.Shared.ChuanSanPlan.Capability, StringComparer.Ordinal) == true;
+
+    internal async Task<Mistletoe.Shared.ChuanSanReply?> SyncChuanSanAsync(Mistletoe.Shared.ChuanSanRequest request, CancellationToken ct)
+    {
+        if (!SupportsChuanSan || _gateway is not { IsConnected: true } gateway || !IsControlRoomReady || request.RoomCode != _roomCode)
+            return null;
+        var context = DesktopControlContext;
+        var reply = await gateway.InvokeCommandAsync("control.chuansan.sync", new { request }, ct: ct);
+        return ReferenceEquals(gateway, _gateway) && context == DesktopControlContext && IsControlRoomReady
+            ? reply.DeserializePayload<Mistletoe.Shared.ChuanSanReply>() : null;
     }
 
     internal bool SupportsPot => _gateway?.ServerCapabilities.Contains("pot.v1", StringComparer.Ordinal) == true;

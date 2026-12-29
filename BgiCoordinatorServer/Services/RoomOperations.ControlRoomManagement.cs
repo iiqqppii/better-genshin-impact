@@ -62,12 +62,14 @@ public sealed partial class RoomOperations
         var settings = room.MemberPurchaseSettings;
         var view = DescribeRegisteredRooms([room]).Single() with
         {
+            ChuanSanSettings = room.ChuanSanSettings, ChuanSanRevision = room.ChuanSanRevision,
             PurchaseSettings = settings is null ? null : settings with { ShortRouteMode = settings.ShortRouteMode ?? false }
         };
         return new { success = true, room = view, supportsPurchaseSettings = true };
     }
 
-    internal ControlRoomManagementResult SaveMemberPurchaseSettings(string code, string uid, string password, PurchaseRoomSettings? settings)
+    internal ControlRoomManagementResult SaveMemberPurchaseSettings(string code, string uid, string password, PurchaseRoomSettings? settings,
+        PurchaseRoomSettings? expectedSettings = null)
     {
         if (settings?.HolderUids is not { Count: >= 3 } || settings.MainOnlineWaitSeconds < 0 || settings.FinalOnlineWaitSeconds < 0
             || settings.HolderPreparationWaitSeconds < 0 || settings.GatheringRecoveryWaitSeconds < 0)
@@ -78,6 +80,9 @@ public sealed partial class RoomOperations
             if (!_controlRoomAuth.IsCurrentMember(member, uid)) return new(false, "未确认登记成员身份，请核对房号和入房密码");
             var reg = _controlRoomAuth.GetPurchaseRoom(code);
             if (reg.Settings is null) return new(false, "该房间当前不是团购房间，请重新读取档案");
+            if (expectedSettings != null && (expectedSettings.HolderUids == null || !reg.Settings.HolderUids.SequenceEqual(expectedSettings.HolderUids)
+                || (reg.Settings with { ShortRouteMode = reg.Settings.ShortRouteMode ?? false }) != (expectedSettings with { HolderUids = reg.Settings.HolderUids })))
+                return new(false, "团购设置已变化，请重新读取");
             if (!TryPurchaseRoles(reg.Uids, settings, out _, out _)) return new(false, "请从登记成员中选择至少三个不同的占位小号，并保留至少一个主号");
             var saved = _controlRoomAuth.UpdatePurchaseRoom(code, true, settings);
             if (saved is null) return new(false, "未保存团购设置，请重新读取档案");
@@ -99,17 +104,19 @@ public sealed partial class RoomOperations
         }
     }
 
-    internal ControlRoomManagementResult SaveMemberRoomType(string code, string uid, string password, string roomType)
+    internal ControlRoomManagementResult SaveMemberRoomType(string code, string uid, string password, string roomType,
+        ChuanSanRoomSettings? chuanSanSettings = null, string? expectedChuanSanRevision = null)
     {
         lock (_batchGate)
         {
             if (_controlRoomAuth.ReadMemberRegistration(code, uid, password) is null)
                 return new(false, "未确认登记成员身份，请核对房号和入房密码");
-            return ChangeRegisteredRoomType(code, roomType, uid);
+            return ChangeRegisteredRoomType(code, roomType, uid, chuanSanSettings, expectedChuanSanRevision);
         }
     }
 
-    internal ControlRoomManagementResult ChangeRegisteredRoomType(string code, string roomType, string? memberUid = null)
+    internal ControlRoomManagementResult ChangeRegisteredRoomType(string code, string roomType, string? memberUid = null,
+        ChuanSanRoomSettings? chuanSanSettings = null, string? expectedChuanSanRevision = null)
     {
         lock (_batchGate)
         {
@@ -117,9 +124,9 @@ public sealed partial class RoomOperations
             var previous = _controlRoomAuth.GetPurchaseRoom(code);
             var result = _controlRoomAuth.SetRoomType(code, roomType, () =>
                 (_controlBatches.TryGetValue(group, out var batch) && !batch.IsTerminal)
-                || PotRoomBusy(group) || PurchaseRoomBusy(group)
+                || PotRoomBusy(group) || PurchaseRoomBusy(group) || ChuanSanBusy(group)
                 || _roomManager.GetControlRoomPlayers(group).Any(player => player.Online && player.AutoHoeingRunning
-                    || RoomManager.HasLiveOnlineIntent(player, _roomManager.ControlUtcNow)), memberUid);
+                    || RoomManager.HasLiveOnlineIntent(player, _roomManager.ControlUtcNow)), memberUid, chuanSanSettings, expectedChuanSanRevision);
             if (result.Success && previous.RoomType != roomType && previous.Settings == null
                 && _controlRoomAuth.GetPurchaseRoom(code).Settings is { } settings)
                 CurrentPurchaseRuntime(group, previous.Uids, settings, purposeChanged: true);
@@ -155,6 +162,10 @@ public sealed partial class RoomOperations
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public PurchaseRoomSettings? PurchaseSettings { get; init; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public ChuanSanRoomSettings? ChuanSanSettings { get; init; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? ChuanSanRevision { get; init; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public PurchaseRoomView? Purchase { get; init; }
     }
 
@@ -171,7 +182,7 @@ public sealed partial class RoomOperations
             var purchase = purchases.GetValueOrDefault(room.RoomCode);
             return room with { Note = notes?.GetValueOrDefault(room.RoomCode),
                 LogBackupEnabled = _controlRoomAuth.LogBackupAllowed(room.RoomCode),
-                Purpose = room.RoomType == ControlRoomType.Pot ? "pot" : settings is not null || purchase is { Ended: false } && !string.IsNullOrEmpty(purchase.BatchId)
+                Purpose = room.RoomType is ControlRoomType.Pot or ControlRoomType.ChuanSan ? room.RoomType : settings is not null || purchase is { Ended: false } && !string.IsNullOrEmpty(purchase.BatchId)
                     ? "purchase" : "hoeing", PurchaseSettings = settings, Purchase = purchase };
         });
         var matches = views.Where(room => (status is null || room.Busy == (status == "busy"))
@@ -245,17 +256,17 @@ public sealed partial class RoomOperations
             || _controlRoomSessions.Values.Any(session => session.Group == group && session.Stage != ControlRoomStage.Left)
             || (_controlBatches.TryGetValue(group, out var batch) && !batch.IsTerminal)
             || _roomManager.GetControlRoomPlayers(group).Any(player => RoomManager.HasLiveOnlineIntent(player, _roomManager.ControlUtcNow))
-            || PotRoomBusy(group) || PurchaseRoomBusy(group);
+            || PotRoomBusy(group) || PurchaseRoomBusy(group) || ChuanSanBusy(group);
     }
 
     private static bool ValidOwnerOperation(string action, string uid, string code) => ControlRoomAuth.IsMemberUid(uid)
-        && (action == "list" && code.Length == 0 || action == "delete" && code.Length == 6 && code.All(char.IsAsciiLetterOrDigit));
+        && (action == "list" && code.Length == 0 || action is "delete" or RoomExecutionRules.OwnerAction && code.Length == 6 && code.All(char.IsAsciiLetterOrDigit));
 
     private static long CurrentChallengeWindow() => DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 60;
 
     private string OwnerChallenge(GatewayHandlerContext ctx, string action, string uid, string code, long window)
         => Convert.ToHexString(HMACSHA256.HashData(_roomOwnerChallengeKey,
-            Encoding.UTF8.GetBytes($"{ctx.ConnectionId}\n{window}\n{action}\n{uid}\n{code}\n{(action == "delete" ? _controlRoomAuth.GetRegistrationVersion(code) : "")}")));
+            Encoding.UTF8.GetBytes($"{ctx.ConnectionId}\n{window}\n{action}\n{uid}\n{code}\n{(action == "list" ? "" : _controlRoomAuth.GetRegistrationVersion(code))}")));
 
     private string? VerifyRoomOwner(GatewayHandlerContext ctx, string action, string uid, string code,
         string publicKey, string challenge, string signature)

@@ -117,6 +117,8 @@ public class ConfigService : IConfigService
     }
 
     private bool HasPendingChanges => Interlocked.Read(ref _changeSeq) != Interlocked.Read(ref _persistedSeq);
+    internal long RoomSettingsRevision => Interlocked.Read(ref _changeSeq);
+    internal bool RoomSettingsPersisted => !HasPendingChanges;
 
     public AllConfig Get()
     {
@@ -454,6 +456,7 @@ public class ConfigService : IConfigService
                 ServantFiles.Save(Global.UserRoot, snapshot.Servant);
                 WriteJsonAtomically(snapshot.Json);
                 Interlocked.Exchange(ref _persistedSeq, snapshot.Seq);
+                ExternalInterface.RoomExecutionSettings.NotifyChanged();
             }
             catch (Exception e)
             {
