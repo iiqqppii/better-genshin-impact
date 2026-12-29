@@ -46,6 +46,9 @@ internal static class TeapotRelayDecisions
         return Resolve(primary, secondary, eligible);
     }
 
+    internal static bool WaitForGroundSwitch(long sentFrame, long frame, long now, bool confirmed) =>
+        now - sentFrame < 600 && (frame <= sentFrame || !confirmed);
+
     internal const double ShortCooldownSeconds = 2;
 
     internal static bool AwaitingMavuikaStart(bool attempted, DateTime castAt, DateTime now) =>
@@ -98,17 +101,24 @@ internal static class TeapotRelayDecisions
         return readyObserved || readyAt != default ? TravelAvailability.Ready : TravelAvailability.Unknown;
     }
 
-    // 已在场且有技能时不切人。明确的再次上车证据优先于冰神短 CD；仅待核实的机会不打断短等待。
-    internal static string? Choose(string? active, IReadOnlyList<string> candidates, Func<string, TravelAvailability> availability)
+    // 已在场且有技能时不切人。当前位等 CD 时允许已明确就绪的接力，未证实的机会不打断短等待。
+    internal static string? Choose(string? active, IReadOnlyList<string> candidates, Func<string, TravelAvailability> availability,
+        bool preferMavuikaCheck = false)
     {
         if (active != null && candidates.Contains(active))
         {
             var current = availability(active);
-            if (current is TravelAvailability.Active or TravelAvailability.Ready or TravelAvailability.TrySkill) return active;
+            if (current is TravelAvailability.Active or TravelAvailability.Reboard) return active;
+            if (preferMavuikaCheck && active != "玛薇卡" && candidates[0] == "玛薇卡" &&
+                availability("玛薇卡") == TravelAvailability.Reboard) return "玛薇卡";
+            if (current is TravelAvailability.Ready or TravelAvailability.TrySkill) return active;
             if (current is TravelAvailability.CheckingCooldown or TravelAvailability.ShortCooldown)
-                return active == Anastasya && candidates.Contains("玛薇卡") && availability("玛薇卡") == TravelAvailability.Reboard
-                    ? "玛薇卡" : null;
+                return candidates.FirstOrDefault(name => name != active && availability(name) is
+                    TravelAvailability.Ready or TravelAvailability.Reboard or TravelAvailability.Active);
         }
+        // 只在明确指定玛薇卡为主位且距离筛选通过时优先切回看图。每次施放仅有一次机会，不能直接按 E。
+        if (preferMavuikaCheck && candidates.Count > 0 && candidates[0] == "玛薇卡" && active != "玛薇卡" &&
+            availability("玛薇卡") == TravelAvailability.CheckBoard) return "玛薇卡";
         return candidates.FirstOrDefault(name => availability(name) is TravelAvailability.Ready or TravelAvailability.Active or TravelAvailability.Reboard)
             ?? (active != null && candidates.Contains(active) && availability(active) == TravelAvailability.Unknown ? active : null)
             ?? candidates.FirstOrDefault(name => availability(name) == TravelAvailability.Unknown)
@@ -121,7 +131,7 @@ internal static class TeapotRelayDecisions
     internal static bool CanRestoreApproachSprint(string mode, Waypoint point, string? originalMove, bool ground, bool travelActive) =>
         mode == "连续赶路" && ground && !travelActive && ContinuousTravelDecisions.GroundMove(originalMove) &&
         (point.Action == ActionEnum.Fight.Code && (point.Type == WaypointType.Path.Code || point.Type == WaypointType.Target.Code) ||
-         point.Type == WaypointType.Path.Code && string.IsNullOrEmpty(point.Action) && point.PickupTargetCount == null);
+         TeapotTravelStopDecisions.IsOrdinaryApproach(point));
 
     internal static bool ShouldOrdinarySprint(bool permitted, double distance, bool fight, bool slowApproach = false) =>
         permitted && distance > (fight ? 5 : slowApproach ? 35 : 20);
@@ -129,15 +139,28 @@ internal static class TeapotRelayDecisions
     internal static bool NeedsRunSprintUpdate(bool desired, bool recorded, bool keyDown) =>
         desired != recorded || desired != keyDown;
 
-    internal static bool CanTravel(string name, string? move, bool mavuikaFly) => GroundTravel(move) ||
-        name == "玛薇卡" && (move == MoveModeEnum.Climb.Code || move == MoveModeEnum.Jump.Code || mavuikaFly && move == MoveModeEnum.Fly.Code);
+    internal static bool IsMavuikaRouteFlight(string? name, string? move, bool enabled) =>
+        enabled && name == "玛薇卡" && move == MoveModeEnum.Fly.Code;
 
-    // 这里仅判技能是否可延续；普通 W 的 walk/run/dash 交接独立判断。
-    // 密集节点不因固定 25 距离退出技能，改由连续到达半径和实际转角控制。
+    internal static bool CanTravel(string name, string? move, bool mavuikaFly) => GroundTravel(move) ||
+        name == "玛薇卡" && (move == MoveModeEnum.Climb.Code || move == MoveModeEnum.Jump.Code) ||
+        IsMavuikaRouteFlight(name, move, mavuikaFly);
+
+    // 飞行点的 stop_flying 是到点动作，不是进入本段时的停车指令。
+    internal static bool ApproachingNonGround(string mode, Waypoint current, Waypoint? next, double? nextDistance,
+        double distance, string name, int startupDistance, bool turnTooSharp, bool flyEnabled, bool starting) =>
+        !IsMavuikaRouteFlight(name, current.MoveMode, flyEnabled) && (!starting || distance <= startupDistance) &&
+        Approaching(mode, current, next, nextDistance, distance, name, startupDistance, turnTooSharp);
+
+    // 慢走只延续已有状态，启动资格仍由 CanTravel 判断。涉及慢走时保留原来的短段限制。
     internal static bool CanContinue(string mode, Waypoint current, Waypoint? next, double? nextDistance) =>
-        mode == "连续赶路" && ContinuousTravelDecisions.PlainPath(current) && GroundTravel(current.MoveMode) &&
-        ContinuousTravelDecisions.PlainPath(next) && GroundTravel(next!.MoveMode) &&
-        nextDistance is double length && double.IsFinite(length) && length >= 0;
+        mode == "连续赶路" && ContinuousTravelDecisions.PlainPath(current) && ContinuousTravelDecisions.PlainPath(next) &&
+        nextDistance is double length && double.IsFinite(length) && length >= 0 &&
+        (GroundTravel(current.MoveMode) && GroundTravel(next!.MoveMode) ||
+         length >= 25 && string.IsNullOrEmpty(current.SyncPointId) && string.IsNullOrEmpty(next!.SyncPointId));
+
+    internal const int OrdinaryStopDistance = 20;
+    internal static int OrdinaryExitDistance(Waypoint point) => point.Action == ActionEnum.Fight.Code ? 10 : OrdinaryStopDistance;
 
     internal static int ApproachDistance(string mode, string? avatar) =>
         avatar == Anastasya ? 25 : mode == "连续赶路" ? 40 : 30;
@@ -146,13 +169,15 @@ internal static class TeapotRelayDecisions
     internal static bool Approaching(string mode, Waypoint current, Waypoint? next, double? nextDistance,
         double distance, string? avatar, double startupDistance, bool turnTooSharp)
     {
-        double approach = ApproachDistance(mode, avatar);
-        if (avatar is not ("玛薇卡" or Anastasya)) approach = Math.Min(Math.Max(6, startupDistance), approach);
+        bool ordinary = mode == "连续赶路" && ContinuousTravelDecisions.GroundMove(current.MoveMode) &&
+            TeapotTravelStopDecisions.IsOrdinaryApproach(current);
+        double approach = ordinary ? OrdinaryExitDistance(current) : ApproachDistance(mode, avatar);
+        if (!ordinary && avatar is not ("玛薇卡" or Anastasya)) approach = Math.Min(Math.Max(6, startupDistance), approach);
         return distance <= approach && (!CanContinue(mode, current, next, nextDistance) || turnTooSharp);
     }
 
-    internal static double MavuikaMovementMinimum(bool riding, int startupDistance, double approachDistance) =>
-        riding ? Math.Max(10, approachDistance) : startupDistance;
+    internal static double MavuikaMovementMinimum(bool riding, int startupDistance, double approachDistance, bool routeFlight = false) =>
+        !riding ? startupDistance : routeFlight ? 10 : Math.Max(10, approachDistance);
 
     internal static bool SharpTurn(Waypoint? previous, Waypoint current, Waypoint? next, string? avatar)
     {

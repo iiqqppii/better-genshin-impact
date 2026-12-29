@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace BetterGenshinImpact.GameTask.AutoPathing;
@@ -14,18 +15,10 @@ public static class MwkFlyJumpDecisions
     public static int Clamp(int distance) => distance < 0 ? 0 : distance;
 
     /// <summary>
-    /// 判定是否应触发玛薇卡挑飞动作。
-    /// threshold==0 时恒不触发（等效关闭挑飞，R1.4）；
-    /// threshold>0 时需同时满足 distance>threshold 且当前非飞行状态（R1.5/R1.9）。
+    /// 地面跳飞也受“飞行赶路”开关控制。距离设为 0 时单独关闭跳飞。
     /// </summary>
-    /// <param name="threshold">挑飞触发距离阈值（已钳制的 >=0 值）</param>
-    /// <param name="distance">当前与目标点的距离</param>
-    /// <param name="isFlying">当前是否处于飞行状态（Bv.GetMotionStatus == MotionStatus.Fly）</param>
-    public static bool ShouldTriggerMwkFlyJump(int threshold, double distance, bool isFlying)
-    {
-        if (threshold <= 0) return false;
-        return distance > threshold && !isFlying;
-    }
+    public static bool ShouldTriggerMwkFlyJump(bool flyEnabled, int threshold, double distance, bool isFlying) =>
+        flyEnabled && threshold > 0 && distance > threshold && !isFlying;
 
     // 原茶包计划飞行距离-时间表。与普通跳飞启动距离独立，沿用原分档。
     internal static int RouteFlightTime(double distance) => distance switch
@@ -45,14 +38,84 @@ public static class MwkFlyJumpDecisions
         _ => 0
     };
 
+    internal enum FlightCue { Unknown, Motorcycle, Gliding, Missing, Mounted }
+
+    // 通用飞行模板也会搜索第二个空格键位。只有摩托箭头和该键位同时出现，才允许主动收尾。
+    internal static FlightCue ClassifyFlightCue(bool riding, bool spaceKey, byte blue, byte green, byte red)
+    {
+        if (riding && spaceKey && blue >= 250 && green >= 250 && red >= 250) return FlightCue.Motorcycle;
+        if (spaceKey) return riding ? FlightCue.Unknown : FlightCue.Gliding;
+        return riding ? FlightCue.Mounted : FlightCue.Missing;
+    }
+
+    internal enum FlightAction { Continue, HandOff, FinishJump }
+
+    // 计时是摩托赶路的控制上限，不是到点证据。远处交回滑翔时不主动收翼。
+    internal static bool CanFinishAtTimeout(double remaining) => double.IsFinite(remaining) && remaining >= 0 && remaining <= 40;
+
+    // 双跳后的提示尚在刷新，短距离分档也不能在起飞宽限期内交回普通空格。
+    internal static int FlightControlDuration(int plannedMs, int firstCheckMs) => Math.Max(plannedMs, firstCheckMs);
+
+    // 缺失提示不是普通滑翔证据。只有连续确认滑翔才提前交接，计时到期仍须新鲜摩托提示才能补跳。
+    internal sealed class FlightMonitor(long? takeoffFrame)
+    {
+        private long? _lastFrame = takeoffFrame;
+        private int _gliding;
+        internal bool FlightConfirmed { get; private set; }
+        internal FlightAction Observe(FlightCue cue, long? frame, bool expired)
+        {
+            if (frame.HasValue && frame == _lastFrame) return expired ? FlightAction.HandOff : FlightAction.Continue;
+            _lastFrame = frame;
+            if (cue == FlightCue.Motorcycle) FlightConfirmed = true;
+            if (expired) return cue == FlightCue.Motorcycle ? FlightAction.FinishJump : FlightAction.HandOff;
+            _gliding = cue == FlightCue.Gliding ? _gliding + 1 : 0;
+            return _gliding >= 3 ? FlightAction.HandOff : FlightAction.Continue;
+        }
+    }
+
+    // 恢复原点按时序。一次点按独立完成按下和释放，两跳之间不识图。
+    internal static async Task RunRouteTakeoffAsync(Action<int> press, Func<int, CancellationToken, Task> delay, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        press(1);
+        await delay(150, ct);
+        ct.ThrowIfCancellationRequested();
+        press(2);
+    }
+
+    // 只允许从已经见过的空中状态转为稳定地面后补救一次。骑乘、漏识和重复帧不算落地。
+    internal sealed class LandingEvidence
+    {
+        private bool _airborne;
+        private bool _used;
+        private long _last = long.MinValue;
+        private long? _groundSince;
+        internal bool Observe(long tick, bool airborne, bool grounded)
+        {
+            if (_used || tick <= _last) return false;
+            if (_last != long.MinValue && tick - _last > TeapotTravelDistance.MaxAgeMs) _groundSince = null;
+            _last = tick;
+            if (airborne) _airborne = true;
+            if (!grounded || airborne || !_airborne)
+            {
+                _groundSince = null;
+                return false;
+            }
+            _groundSince ??= tick;
+            return _used = tick - _groundSince.Value >= 200;
+        }
+    }
+
+    private static readonly int[] JumpIntervals = [150, 100, 10, 150];
+    internal static readonly double JumpDurationSeconds = System.Linq.Enumerable.Sum(JumpIntervals) / 1000d;
+
     // 每次按键前由调用方重新检查最新距离和取消状态；保留原四次输入及等待间隔。
     internal static async Task RunJumpSequenceAsync(Func<int, bool> tryJump, Func<int, Task> delay)
     {
-        int[] intervals = [150, 100, 10, 150];
-        for (int i = 0; i < intervals.Length; i++)
+        for (int i = 0; i < JumpIntervals.Length; i++)
         {
             if (!tryJump(i + 1)) return;
-            await delay(intervals[i]);
+            await delay(JumpIntervals[i]);
         }
     }
 }

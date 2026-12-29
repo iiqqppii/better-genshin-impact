@@ -80,6 +80,51 @@ internal sealed class TeapotApproachGuard
     }
 }
 
+// 路线下落确认超时后，只在原地复核，不重放路线的收翼/开翼动作。
+internal sealed class TeapotLandingRecovery(long startedAt)
+{
+    private const int ReviewMs = 3000;
+    private long _lastFrame = startedAt;
+    private long? _since;
+    private string? _role;
+    private TeapotFooting _footing;
+    private Point2f _position;
+    private bool _attackSent;
+
+    internal TeapotTravelStopStep Observe(string? role, TeapotFooting footing, Point2f position, long frameTick, long now)
+    {
+        if (now - startedAt >= ReviewMs) return TeapotTravelStopStep.Failed;
+        if (frameTick <= _lastFrame) return TeapotTravelStopStep.Wait;
+        long gap = frameTick - _lastFrame;
+        _lastFrame = frameTick;
+        if (string.IsNullOrEmpty(role) || !ContinuousTravelDecisions.FreshArrivalFrame(frameTick, now) ||
+            footing is not (TeapotFooting.Ground or TeapotFooting.Airborne) ||
+            footing == TeapotFooting.Ground && !TrustedMiniMapPosition.IsValid(position))
+        {
+            _since = null;
+            return TeapotTravelStopStep.Wait;
+        }
+        if (!_since.HasValue || gap > 500 || _role != role || _footing != footing ||
+            footing == TeapotFooting.Ground && _position.DistanceTo(position) > 10)
+        {
+            _since = frameTick;
+            _role = role;
+            _footing = footing;
+            _position = position;
+            return TeapotTravelStopStep.Wait;
+        }
+        if (footing == TeapotFooting.Ground && frameTick - _since.Value >= 200)
+            return TeapotTravelStopStep.Ready;
+        if (footing == TeapotFooting.Airborne && !_attackSent && frameTick - _since.Value >= 500)
+        {
+            _attackSent = true;
+            _since = null;
+            return TeapotTravelStopStep.Land;
+        }
+        return TeapotTravelStopStep.Wait;
+    }
+}
+
 // 单一停止动作的有界确认，不以失识或已发送按键代替落地/下车结果。
 internal sealed class TeapotTravelStopState
 {
@@ -87,7 +132,36 @@ internal sealed class TeapotTravelStopState
     private long? _startedAt;
     private long _lastFrame = long.MinValue;
     internal long LastFrame => _lastFrame;
+    private long? _ordinaryFrame;
+    private string? _ordinaryRole;
+    internal bool IsRepeatedOrdinaryFrame(long frameTick, string? role) => _ordinaryFrame == frameTick && _ordinaryRole == role;
+    // 仅恢复普通移动，不确认落地。游泳可直接复核；图标失识沿用原换人等待窗口。
+    internal bool ObserveOrdinaryMovement(Waypoint waypoint, string? role, bool swimming, bool uncertain, long frameTick, bool continuing)
+    {
+        bool eligible = ContinuousTravelDecisions.PlainPath(waypoint) && string.IsNullOrEmpty(waypoint.SyncPointId) &&
+            (swimming || uncertain && (continuing || _startedAt is long start && frameTick - start >= 3000));
+        if (!eligible)
+        {
+            _ordinaryFrame = null;
+            return false;
+        }
+        if (_ordinaryFrame is long last && frameTick <= last) return false;
+        bool confirmed = _ordinaryRole == role && _ordinaryFrame is long prior && frameTick - prior <= TeapotTravelDistance.MaxAgeMs;
+        _ordinaryFrame = frameTick;
+        _ordinaryRole = role;
+        return confirmed;
+    }
     private long? _lastLand, _lastDismount, _lastBrake;
+    private bool _routeLanding;
+    private long? _airborneSince;
+    private bool _routeLandingRetried;
+
+    // 路线已经发出下落攻击。沿用停车的落地证据和超时，不把动画第一帧当作已落地。
+    internal static TeapotTravelStopState AfterMavuikaPlunge(long sentAt) => new()
+    {
+        _routeLanding = true, Role = "玛薇卡", _startedAt = sentAt, _lastLand = sentAt, _lastFrame = sentAt,
+        HasActed = true, NeedsReposition = true
+    };
     private int _dismountAttempts, _groundFrames, _brakeAttempts;
     private long _groundSince;
     private long? _uncertainGroundSince, _groundAfterLandSince;
@@ -98,13 +172,61 @@ internal sealed class TeapotTravelStopState
     internal bool BrakeConfirmed(string name, long now) => Role == name && _lastBrake is long start && now - start >= 300;
     internal bool IsBraking(string name) => Role == name && _lastBrake.HasValue;
     internal bool CanConfirmExitCooldown => Role == "玛薇卡" && _lastDismount.HasValue;
+    internal TeapotFooting ClassifyMavuika(TeapotMavuikaIcon icon, bool cooldown)
+    {
+        // 上车图标是已离车的直接证据，不因战技仍在冷却而丢弃。仍需独立地面帧复核。
+        if (icon == TeapotMavuikaIcon.Boardable) return TeapotFooting.Boardable;
+        if (cooldown) return icon != TeapotMavuikaIcon.Riding && CanConfirmExitCooldown
+            ? TeapotFooting.ExitCooldown : TeapotFooting.Transition;
+        return icon switch
+        {
+            TeapotMavuikaIcon.Riding => TeapotFooting.ActiveSkill,
+            TeapotMavuikaIcon.SkillReady => TeapotFooting.Ground,
+            _ => TeapotFooting.GroundUncertain
+        };
+    }
+
     private TeapotFooting _groundEvidence;
 
-    // 仅继承进入复核时已按住的 W。制动后本轮不能再取得前进许可。
+    // 仅限进入复核时已在前进的玛薇卡，短暂失识后可用新帧重新核对前进条件。
+    private bool _mavuikaWalkingReview;
     private string? _walkingRole;
     private Point2f _walkingPosition;
     private long _walkingTick;
     internal bool Walking => _walkingRole != null;
+    // 普通导航持有 W，停车复核只持有技能输入。两者不能共用制动和到点条件。
+    internal bool NavigationOwnsForward { get; set; }
+    internal bool ReviewExpired { get; set; }
+    internal static bool CanReviewDuringNavigation(Waypoint point, string originalMove, string? role) =>
+        role is "玛薇卡" or TeapotRelayDecisions.Anastasya or "希诺宁" &&
+        TeapotRelayDecisions.GroundTravel(originalMove) && TeapotTravelStopDecisions.IsOrdinaryApproach(point);
+    // 下车动画与定位帧的有效期独立。只有实际按过退出 E，且本帧仍能确认地面和角色时才允许前进。
+    internal bool CanWalkThroughExitIconGap { get; private set; }
+    internal bool CanResumeWalkingReview => !Walking && _mavuikaWalkingReview && CanConfirmExitCooldown && _lastLand == null && !_switchAttempted;
+
+    internal bool TryResumeWalkingReview(Waypoint waypoint, string originalMove, Point2f position, double distance, long frameTick, float? angle)
+    {
+        if (!CanResumeWalkingReview || frameTick <= _walkingTick || frameTick != LastFrame) return false;
+        if (distance <= BrakeRadius || !double.IsFinite(distance) || distance > Navigation.GetDistance(waypoint, _walkingPosition) + 0.5 ||
+            ContinuousTravelDecisions.Reached(waypoint, null, position, _walkingPosition, 6))
+        {
+            _mavuikaWalkingReview = false;
+            return false;
+        }
+        // 复核期间使用自己的坐标采样。失败或旧定位过期时只更新起点，同一帧不能再次授权。
+        if (frameTick - _walkingTick <= TeapotTravelDistance.MaxAgeMs &&
+            CanKeepWalking(true, Role, waypoint, originalMove, position, distance, frameTick, angle, _walkingPosition, _walkingTick))
+            return true;
+        _walkingTick = frameTick;
+        _walkingPosition = position;
+        return false;
+    }
+
+    internal bool CanMoveDuringReview(TeapotFooting footing, TeapotTravelStopStep step) =>
+        step == TeapotTravelStopStep.Wait && footing == TeapotFooting.GroundUncertain && CanWalkThroughExitIconGap ||
+        step is TeapotTravelStopStep.Wait or TeapotTravelStopStep.Dismount or TeapotTravelStopStep.Ready &&
+        footing is TeapotFooting.ActiveSkill or TeapotFooting.Transition or TeapotFooting.Ground or TeapotFooting.Boardable or TeapotFooting.ExitCooldown;
+    internal const double BrakeRadius = 12;
     internal static float SteeringLimit(double distance) => distance > 25 ? 30 : 15;
     internal void StopWalking() => _walkingRole = null;
 
@@ -123,7 +245,7 @@ internal sealed class TeapotTravelStopState
         else if (!Walking || role != _walkingRole || frameTick <= _walkingTick || frameTick - _walkingTick > TeapotTravelDistance.MaxAgeMs)
             return false;
 
-        if (angle is not float diff || !float.IsFinite(diff) || Math.Abs(diff) >= SteeringLimit(distance) || !double.IsFinite(distance) || distance <= 12)
+        if (angle is not float diff || !float.IsFinite(diff) || Math.Abs(diff) >= SteeringLimit(distance) || !double.IsFinite(distance) || distance <= BrakeRadius)
             return false;
         var prior = entering ? previousPosition : _walkingPosition;
         if (prior is { } from)
@@ -136,6 +258,7 @@ internal sealed class TeapotTravelStopState
                 ContinuousTravelDecisions.Reached(waypoint, null, position, from, 6)) return false;
         }
         _walkingRole = role;
+        _mavuikaWalkingReview = role == "玛薇卡";
         _walkingPosition = position;
         _walkingTick = frameTick;
         return true;
@@ -144,9 +267,40 @@ internal sealed class TeapotTravelStopState
     internal TeapotTravelStopStep Observe(TeapotFooting footing, long frameTick, long now, bool allowSwitch, string? role = null)
     {
         _startedAt ??= now;
+        CanWalkThroughExitIconGap = false;
         if (frameTick <= _lastFrame)
             return now - _startedAt.Value >= TimeoutMs ? TeapotTravelStopStep.Failed : TeapotTravelStopStep.Wait;
+        long gap = frameTick - _lastFrame;
         _lastFrame = frameTick;
+        if (_routeLanding)
+        {
+            if (now - _startedAt.Value >= TimeoutMs) return TeapotTravelStopStep.Failed;
+            if (gap > 500)
+            {
+                _airborneSince = _groundAfterLandSince = null;
+                _groundFrames = 0;
+            }
+            if (role != Role || !ContinuousTravelDecisions.FreshArrivalFrame(frameTick, now) ||
+                footing is not (TeapotFooting.Airborne or TeapotFooting.Ground))
+            {
+                _airborneSince = _groundAfterLandSince = null;
+                _groundFrames = 0;
+                return TeapotTravelStopStep.Wait;
+            }
+            // 此阶段只看空地状态，技能退出仍由下一路点决定。一次漏识不能触发反复下落攻击。
+            if (footing == TeapotFooting.Airborne)
+            {
+                _airborneSince ??= frameTick;
+                if (_routeLandingRetried || frameTick - _airborneSince.Value < 500 || now - _startedAt.Value < 1200)
+                {
+                    _groundAfterLandSince = null;
+                    _groundFrames = 0;
+                    return TeapotTravelStopStep.Wait;
+                }
+                _routeLandingRetried = true;
+            }
+            else _airborneSince = null;
+        }
         if (role != null && role != Role)
         {
             Role = role;
@@ -191,6 +345,8 @@ internal sealed class TeapotTravelStopState
         if (footing == TeapotFooting.GroundUncertain || footing == TeapotFooting.Transition)
             _uncertainGroundSince ??= now;
         else _uncertainGroundSince = null;
+        CanWalkThroughExitIconGap = footing == TeapotFooting.GroundUncertain && role == "玛薇卡" &&
+            CanConfirmExitCooldown && _lastDismount is long sent && now - sent < TeapotMavuikaRideState.DismountAnimationMs;
         // 确认地面身份但技能长期无法识别，不盲按E；允许换人时使用普通行走位补救。
         if (_uncertainGroundSince is long uncertain && now - uncertain >= 3000 && allowSwitch && !_switchAttempted)
         {
@@ -204,7 +360,9 @@ internal sealed class TeapotTravelStopState
                 _lastLand = now;
                 HasActed = NeedsReposition = true;
                 return TeapotTravelStopStep.Land;
-            case TeapotFooting.ActiveSkill when !_lastDismount.HasValue || now - _lastDismount.Value >= 1200:
+            case TeapotFooting.ActiveSkill when !_lastDismount.HasValue || now - _lastDismount.Value >= TeapotMavuikaRideState.DismountAnimationMs:
+                if ((Role == "玛薇卡" || NavigationOwnsForward) && _dismountAttempts >= 2 && (!allowSwitch || _switchAttempted))
+                    return TeapotTravelStopStep.Wait;
                 if (_dismountAttempts >= 2 && allowSwitch && !_switchAttempted)
                 {
                     _switchAttempted = true;
@@ -250,6 +408,18 @@ internal static class TeapotTravelStopDecisions
                 a.Equals("SPACE", StringComparison.OrdinalIgnoreCase) || a.Equals("VK_SPACE", StringComparison.OrdinalIgnoreCase) ||
                 a.Equals("VK_E", StringComparison.OrdinalIgnoreCase) || a.Equals("VK_Q", StringComparison.OrdinalIgnoreCase)) == true);
     }
+
+    // 只认已解析的完整命令集合。混合采集、按键或移动脚本仍走精细操作路径。
+    internal static bool IsOrdinaryApproach(Waypoint point) => point.Type == WaypointType.Path.Code &&
+        string.IsNullOrEmpty(point.SyncPointId) && point.PickupTargetCount == null &&
+        (string.IsNullOrEmpty(point.Action) || point.Action == ActionEnum.Fight.Code || IsCombatApproachScript(point));
+
+    internal static bool IsCombatApproachScript(Waypoint point) => point.Action == ActionEnum.CombatScript.Code &&
+        point is WaypointForTrack { CombatScript.CombatCommands: { Count: > 0 } commands } &&
+        commands.All(command => command.Method == Method.Wait || command.Method == Method.Attack || command.Method == Method.Skill);
+
+    internal static bool IsWaitOnly(Waypoint point) => IsCombatApproachScript(point) &&
+        ((WaypointForTrack)point).CombatScript!.CombatCommands.All(command => command.Method == Method.Wait);
 
     internal static bool RequiresFineFooting(Waypoint waypoint, CombatScript? script = null)
     {

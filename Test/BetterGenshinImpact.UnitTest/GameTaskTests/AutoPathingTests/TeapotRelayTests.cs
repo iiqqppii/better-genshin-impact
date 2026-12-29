@@ -135,7 +135,7 @@ public class TeapotRelayTests
             ["瓦雷莎", "安娜丝塔夏"], distance, name => name == "瓦雷莎" ? 60 : 30, _ => true);
         var chosen = TeapotRelayDecisions.Choose("瓦雷莎", candidates, _ => TravelAvailability.Ready);
         Assert.Equal(expected, chosen);
-        Assert.Equal(distance > 60 ? null : expected, TeapotRelayDecisions.Choose("瓦雷莎", candidates,
+        Assert.Equal(distance > 30 ? "安娜丝塔夏" : null, TeapotRelayDecisions.Choose("瓦雷莎", candidates,
             name => name == "瓦雷莎" ? TravelAvailability.ShortCooldown : TravelAvailability.Ready));
     }
 
@@ -257,6 +257,32 @@ public class TeapotRelayTests
     }
 
     [Fact]
+    public void A010ShortJumpJitterGetsOneSidestepThenOrdinaryRecoveryOnGround()
+    {
+        var window = new JumpApproachWindow();
+        for (int i = 0; i <= 6; i++)
+            Assert.Equal(JumpApproachWindow.Step.Continue, window.Observe(38.2 + i % 2, i * 500, true, i != 6));
+        Assert.Equal(JumpApproachWindow.Step.Continue, window.Observe(38, 3000, true, true)); // 重复帧
+        Assert.Equal(JumpApproachWindow.Step.Sidestep, window.Observe(38, 3200, true, true));
+        for (int i = 1; i <= 3; i++)
+            Assert.Equal(JumpApproachWindow.Step.Continue, window.Observe(37, 3200 + i * 1000, true, i != 3));
+        Assert.Equal(JumpApproachWindow.Step.Recover, window.Observe(37, 6400, true, true));
+    }
+
+    [Fact]
+    public void JumpProgressLostTrackingAndSkillOwnershipDoNotTriggerEscape()
+    {
+        var window = new JumpApproachWindow();
+        for (int i = 0; i < 15; i++)
+            Assert.Equal(JumpApproachWindow.Step.Continue, window.Observe(45 - i * 2, i * 500, true, true));
+        for (int i = 0; i < 10; i++)
+            Assert.Equal(JumpApproachWindow.Step.Continue, window.Observe(34, 8000 + i * 500, i % 5 != 4, true));
+        foreach (var distance in new[] { 0d, 9, 61, double.NaN, 35 })
+            Assert.Equal(JumpApproachWindow.Step.Continue, window.Observe(distance, 20000, true, true));
+        Assert.Equal(JumpApproachWindow.Step.Continue, window.Observe(35, 26000, true, true));
+    }
+
+    [Fact]
     public void AutomaticPrimaryExcludesSecondaryAndMissingRolesDegrade()
     {
         Assert.Equal(new[] { "玛薇卡", "安娜丝塔夏" }, TeapotRelayDecisions.Resolve("自动", "安娜丝塔夏", ["玛薇卡", "安娜丝塔夏", "班尼特"]));
@@ -266,13 +292,46 @@ public class TeapotRelayTests
     }
 
     [Theory]
+    [InlineData(45.1, "Ready")]
+    [InlineData(111.6, "Unknown")]
+    [InlineData(185.7, "Ready")]
+    public void PrimaryMavuikaGetsOneBoardCheckBeforeSwitchingToIce(double distance, string secondary)
+    {
+        var access = new TeapotMavuikaBoardAccess();
+        var now = DateTime.UnixEpoch.AddSeconds(30);
+        var cast = now.AddSeconds(-5);
+        var candidates = TeapotRelayDecisions.StartupCandidates("玛薇卡", "安娜丝塔夏", ["玛薇卡", "安娜丝塔夏"],
+            distance, role => role == "玛薇卡" ? 45 : 25, _ => true);
+        TravelAvailability Status(string role) => role == "玛薇卡"
+            ? access.Background(TravelAvailability.Cooling, now, cast) : Enum.Parse<TravelAvailability>(secondary);
+        Assert.Equal("安娜丝塔夏", TeapotRelayDecisions.Choose("奥黛塔", candidates, Status));
+        Assert.Equal("玛薇卡", TeapotRelayDecisions.Choose("奥黛塔", candidates, Status, true));
+        access.ConsumeForSwitch(cast);
+        Assert.Equal("安娜丝塔夏", TeapotRelayDecisions.Choose("奥黛塔", candidates, Status, true));
+        Assert.False(TeapotMavuikaRideState.CanStart(TeapotMavuikaIcon.Cooldown));
+    }
+
+    [Theory]
+    [InlineData("Active", "安娜丝塔夏")]
+    [InlineData("Ready", "安娜丝塔夏")]
+    [InlineData("CheckingCooldown", null)]
+    [InlineData("ShortCooldown", null)]
+    public void BoardCheckDoesNotPreemptActiveTravelOrShortWait(string status, string? expected)
+    {
+        TravelAvailability Status(string role) => role == "玛薇卡" ? TravelAvailability.CheckBoard : Enum.Parse<TravelAvailability>(status);
+        Assert.Equal(expected, TeapotRelayDecisions.Choose("安娜丝塔夏", ["玛薇卡", "安娜丝塔夏"], Status, true));
+        Assert.Null(TeapotRelayDecisions.Choose("奥黛塔", [], Status, true));
+    }
+
+    [Theory]
     [InlineData("玛薇卡", "Active", "Ready", "玛薇卡")]
     [InlineData("玛薇卡", "Cooling", "Ready", "安娜丝塔夏")]
     [InlineData("安娜丝塔夏", "Ready", "Ready", "安娜丝塔夏")]
     [InlineData("玛薇卡", "Cooling", "Cooling", null)]
-    [InlineData("玛薇卡", "ShortCooldown", "Ready", null)]
-    [InlineData("安娜丝塔夏", "Ready", "ShortCooldown", null)]
-    [InlineData("安娜丝塔夏", "Ready", "CheckingCooldown", null)]
+    [InlineData("玛薇卡", "ShortCooldown", "Ready", "安娜丝塔夏")]
+    [InlineData("玛薇卡", "CheckingCooldown", "Ready", "安娜丝塔夏")]
+    [InlineData("安娜丝塔夏", "Ready", "ShortCooldown", "玛薇卡")]
+    [InlineData("安娜丝塔夏", "Ready", "CheckingCooldown", "玛薇卡")]
     [InlineData("安娜丝塔夏", "Reboard", "ShortCooldown", "玛薇卡")]
     [InlineData("安娜丝塔夏", "Reboard", "CheckingCooldown", "玛薇卡")]
     [InlineData("安娜丝塔夏", "Reboard", "Active", "安娜丝塔夏")]
@@ -383,6 +442,63 @@ public class TeapotRelayTests
         Assert.False(TeapotMavuikaRideState.CanStart(TeapotMavuikaIcon.Cooldown));
         Assert.False(TeapotMavuikaRideState.CanStart(TeapotMavuikaIcon.Unknown));
         Assert.True(TeapotMavuikaRideState.CanStart(TeapotMavuikaIcon.Boardable));
+    }
+
+    [Fact]
+    public void A031ConfirmedRideAllowsOneNewCheckWithoutPersistingHealthAsCooldown()
+    {
+        var now = DateTime.UnixEpoch.AddSeconds(30);
+        var cast = now.AddSeconds(-13);
+        var access = new TeapotMavuikaBoardAccess();
+        access.ConsumeForSwitch(cast);
+        access.RememberRide(now.AddSeconds(-1.4));
+        TravelAvailability Status() => access.Background(TravelAvailability.Cooling, now, cast);
+        Assert.Equal(TravelAvailability.CheckBoard, Status());
+        Assert.Equal(TravelAvailability.CheckBoard, access.Background(TravelAvailability.Cooling, now, cast));
+        access.ConsumeForSwitch(cast);
+        Assert.Equal(TravelAvailability.Cooling, Status());
+        access.RememberRide(now.AddSeconds(-2.1));
+        Assert.Equal(TravelAvailability.Cooling, Status());
+        access.RememberRide(now);
+        access.Observe(TeapotMavuikaIcon.Unknown, now);
+        Assert.Equal(TravelAvailability.Cooling, Status());
+    }
+
+    [Theory]
+    [InlineData(true, "path", true)]
+    [InlineData(true, "target", true)]
+    [InlineData(true, "teleport", false)]
+    [InlineData(true, "orientation", false)]
+    [InlineData(false, "path", false)]
+    public void TeapotHealthRecoveryRunsAtMovementEndpointOnly(bool teapot, string type, bool expected) =>
+        Assert.Equal(expected, PathExecutor.RecoverAtArrival(teapot, type));
+
+    [Fact]
+    public void ConfirmedReboardTakesPriorityOverIdleRelayButNotOngoingTravel()
+    {
+        string[] roles = ["玛薇卡", "安娜丝塔夏"];
+        string? Choose(TravelAvailability ice) => TeapotRelayDecisions.Choose(roles[1], roles,
+            name => name == roles[0] ? TravelAvailability.Reboard : ice, true);
+        Assert.Equal(roles[0], Choose(TravelAvailability.Ready));
+        Assert.Equal(roles[1], Choose(TravelAvailability.Active));
+    }
+
+    [Fact]
+    public void C006EstimatedCooldownElapsedAllowsOneCheckButNotBlindSkillUse()
+    {
+        var now = DateTime.UnixEpoch.AddSeconds(40);
+        var cast = now.AddSeconds(-18);
+        var access = new TeapotMavuikaBoardAccess();
+        var skill = TeapotRelayDecisions.BackgroundCooldown(false, now, default, false, default, cast, null, 0, default, default);
+        Assert.Equal(TravelAvailability.Unknown, skill);
+        string? Choose() => TeapotRelayDecisions.Choose("伊涅芙", ["玛薇卡", "安娜丝塔夏"],
+            name => name == "玛薇卡" ? access.Background(skill, now, cast) : TravelAvailability.Ready, true);
+        Assert.Equal("玛薇卡", Choose());
+        Assert.Equal("玛薇卡", Choose()); // 切人失败尚未消耗复核机会
+        access.ConsumeForSwitch(cast);
+        Assert.Equal("安娜丝塔夏", Choose());
+        Assert.False(TeapotMavuikaRideState.CanStart(TeapotMavuikaIcon.Unknown));
+        Assert.Equal(TravelAvailability.CheckBoard, access.Background(skill, now, now.AddSeconds(-1)));
     }
 
     [Fact]
@@ -610,11 +726,11 @@ public class TeapotRelayTests
         var straight = new Waypoint { Type = WaypointType.Path.Code, MoveMode = MoveModeEnum.Dash.Code };
         var fight = new Waypoint { Type = WaypointType.Path.Code, MoveMode = MoveModeEnum.Dash.Code, Action = ActionEnum.Fight.Code };
         Assert.False(TeapotRelayDecisions.Approaching("连续赶路", point, straight, 60, 29, "玛薇卡", 45, false));
-        Assert.True(TeapotRelayDecisions.Approaching("连续赶路", point, straight, 60, 38, "玛薇卡", 20, true));
-        Assert.True(TeapotRelayDecisions.Approaching("连续赶路", point, fight, 60, 38, "玛薇卡", 90, false));
+        Assert.False(TeapotRelayDecisions.Approaching("连续赶路", point, straight, 60, 38, "玛薇卡", 20, true));
+        Assert.True(TeapotRelayDecisions.Approaching("连续赶路", point, fight, 60, 20, "玛薇卡", 90, false));
         Assert.False(TeapotRelayDecisions.Approaching("连续赶路", point, fight, 60, 35, "安娜丝塔夏", 30, false));
         Assert.False(TeapotRelayDecisions.Approaching("连续赶路", point, fight, 60, 35, "瓦雷莎", 30, false));
-        Assert.True(TeapotRelayDecisions.Approaching("连续赶路", point, fight, 60, 29, "希诺宁", 30, false));
+        Assert.False(TeapotRelayDecisions.Approaching("连续赶路", point, fight, 60, 29, "希诺宁", 30, false));
         var eligible = TeapotRelayDecisions.StartupCandidates("玛薇卡", "安娜丝塔夏",
             ["玛薇卡", "安娜丝塔夏"], 35, role => role == "玛薇卡" ? 45 : 30,
             role => !TeapotRelayDecisions.Approaching("连续赶路", point, fight, 60, 35, role, role == "玛薇卡" ? 45 : 30, false));

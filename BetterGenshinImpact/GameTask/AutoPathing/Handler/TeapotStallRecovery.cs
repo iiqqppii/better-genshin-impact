@@ -14,6 +14,44 @@ using static BetterGenshinImpact.GameTask.Common.TaskControl;
 
 namespace BetterGenshinImpact.GameTask.AutoPathing;
 
+// 短跳跃点本身就会反复按空格。用到目标的净进展识别贴墙抖动，不靠重复起跳脱困。
+internal sealed class JumpApproachWindow
+{
+    internal enum Step { Continue, Sidestep, Recover }
+    private long? _since;
+    private long _lastTick;
+    private double _anchorDistance;
+    private bool _sidestepped;
+
+    internal Step Observe(double distance, long tick, bool eligible, bool safeToMove)
+    {
+        if (!eligible || !double.IsFinite(distance) || distance is <= 10 or > 60)
+        {
+            _since = null;
+            return Step.Continue;
+        }
+        if (_since.HasValue && tick <= _lastTick) return Step.Continue;
+        if (!_since.HasValue || tick - _lastTick > 1000 || distance <= _anchorDistance - 3)
+        {
+            _since = tick;
+            _anchorDistance = distance;
+            _sidestepped = false;
+        }
+        _lastTick = tick;
+        // 短暂腾空仍可观察路程，只有恢复到安全地面帧才允许纠偏。
+        if (!safeToMove || tick - _since.Value < 3000) return Step.Continue;
+        if (!_sidestepped)
+        {
+            _sidestepped = true;
+            _since = tick;
+            _anchorDistance = distance;
+            return Step.Sidestep;
+        }
+        _since = null;
+        return Step.Recover;
+    }
+}
+
 // 每次 MoveTo 独立计时。沿用原规则：第九次采样起，比较当前点和倒数第八点。
 internal sealed class OrdinaryStuckWindow(DateTime started)
 {
@@ -107,7 +145,7 @@ public partial class PathExecutor
 
     private static BetterGenshinImpact.Core.Recognition.RecognitionObject? _teapotMavuikaDismountArrow;
     private static BetterGenshinImpact.Core.Recognition.RecognitionObject? _teapotMavuikaSkillStar;
-    private TeapotMavuikaIcon ReadTeapotMavuikaIcon(ImageRegion frame)
+    internal static TeapotMavuikaIcon ReadTeapotMavuikaIcon(ImageRegion frame)
     {
         // 茶包赶路实际下车图标为箭头。白/金星形技能图标不能证明在车上（真实RDP样本已复现）。
         _teapotMavuikaDismountArrow ??= new BetterGenshinImpact.Core.Recognition.RecognitionObject

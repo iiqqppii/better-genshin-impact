@@ -16,15 +16,19 @@ internal sealed class TeapotMavuikaBoardAccess
 {
     private DateTime _boardableAt;
     private DateTime _checkedCast;
-
+    private DateTime _ridingAt;
     internal void Observe(TeapotMavuikaIcon icon, DateTime now)
     {
         _boardableAt = icon == TeapotMavuikaIcon.Boardable ? now : default;
+        if (icon != TeapotMavuikaIcon.Riding) _ridingAt = default;
     }
+
+    // 实际骑行后切走，允许一次新的核实。不能把骑行箭头当成可上车图标。
+    internal void RememberRide(DateTime observedAt) => _ridingAt = observedAt;
 
     internal void ConsumeForSwitch(DateTime lastSkillTime)
     {
-        _boardableAt = default;
+        _boardableAt = _ridingAt = default;
         _checkedCast = lastSkillTime;
     }
 
@@ -34,8 +38,11 @@ internal sealed class TeapotMavuikaBoardAccess
         if (_boardableAt != default && _boardableAt >= lastSkillTime && now >= _boardableAt &&
             now - _boardableAt <= TimeSpan.FromMilliseconds(TeapotMavuikaRideState.BoardConfirmationMs))
             return TravelAvailability.Reboard;
-        // 没有图标时，一次施放最多允许一次切回核对；不能因为战技仍在 CD 就彻底排除。
-        if (skill == TravelAvailability.Cooling && lastSkillTime != default && lastSkillTime <= now && lastSkillTime > _checkedCast)
+        if (_ridingAt != default && _ridingAt >= lastSkillTime && now >= _ridingAt &&
+            now - _ridingAt <= TimeSpan.FromMilliseconds(TeapotMavuikaRideState.BoardConfirmationMs))
+            return TravelAvailability.CheckBoard;
+        // 估算到期但没有可信读数时仍是 Unknown，只给一次切回看图机会，不把估算归零当成就绪。
+        if (skill is TravelAvailability.Cooling or TravelAvailability.Unknown && lastSkillTime != default && lastSkillTime <= now && lastSkillTime > _checkedCast)
             return TravelAvailability.CheckBoard;
         return skill;
     }
@@ -56,6 +63,36 @@ internal sealed class TeapotMavuikaRideState
     private long _lastCooldownFrame = long.MinValue;
     private int _cooldownFrames;
 
+    // 切人动画和刚下车时可能短暂匹配下车箭头。只有本轮按过 E 或已确认骑行才直接采信。
+    private long? _arrowSince;
+    private long _lastIconTick = long.MinValue;
+    private int _arrowFrames;
+    internal bool PendingArrow => _arrowSince.HasValue && !Active;
+    private long _lastDismount = long.MinValue;
+    internal void MarkDismount(long tick) => _lastDismount = tick;
+    internal const int DismountAnimationMs = 1200;
+    internal bool DismountSettling(long tick) => _lastDismount != long.MinValue && tick - _lastDismount < DismountAnimationMs;
+
+    internal TeapotMavuikaIcon FilterTravelIcon(TeapotMavuikaIcon icon, long tick)
+    {
+        if (tick < _lastIconTick) return TeapotMavuikaIcon.Unknown;
+        if (icon != TeapotMavuikaIcon.Riding || Active || AwaitingBoardConfirmation(tick))
+        {
+            _arrowSince = null;
+            _lastIconTick = tick;
+            return icon;
+        }
+        if (!_arrowSince.HasValue || tick - _lastIconTick > TeapotTravelDistance.MaxAgeMs)
+        {
+            _arrowSince = tick;
+            _arrowFrames = 1;
+        }
+        else if (tick > _lastIconTick) _arrowFrames++;
+        _lastIconTick = tick;
+        return _arrowFrames >= 3 && tick - _arrowSince.Value >= ConfirmationMs
+            ? TeapotMavuikaIcon.Riding : TeapotMavuikaIcon.Unknown;
+    }
+
     internal bool Active { get; private set; }
     internal bool Missing => Active && _missingFrames > 0;
     internal bool CanProbeCooldown => Active && _missingFrames >= 3 && _lastFrame - _missingSince >= ConfirmationMs;
@@ -73,11 +110,16 @@ internal sealed class TeapotMavuikaRideState
             _ => TeapotMavuikaIcon.Unknown
         };
 
+    // 战技倒计时只限制再次施放。刚按过 E 时仍须等待上下车过渡结束，不能凭残留图标补按。
+    internal static bool NeedsSkillCooldownCheck(TeapotMavuikaIcon icon, bool awaitingConfirmation) =>
+        awaitingConfirmation || icon is not (TeapotMavuikaIcon.Boardable or TeapotMavuikaIcon.Riding);
+
     internal static bool CanStart(TeapotMavuikaIcon icon) => icon is TeapotMavuikaIcon.SkillReady or TeapotMavuikaIcon.Boardable;
 
     internal const int BoardBurstMs = 850;
     internal const int BoardPressIntervalMs = 150;
     internal const int BoardStartupMs = 3000;
+    internal const int FirstBoardReviewMs = 1600;
 
     // 固定时间按键组和观察阶段分离。组内不读图，不受瞬时图标变化影响；组后确认或补下一组。
     // 850ms 短于实际观察到的约1秒上/下车过渡CD；整体3秒有界，首次E被吃仍有足够补按机会。
@@ -88,7 +130,9 @@ internal sealed class TeapotMavuikaRideState
         if (!CanStart(initialIcon)) return new(0, MavuikaBoardOutcome.Unconfirmed, false);
         int presses = 0;
         bool skillPressed = false;
-        long deadline = clock() + BoardStartupMs;
+        long start = clock();
+        long deadline = start + BoardStartupMs;
+        long retryAfter = start + FirstBoardReviewMs;
         var icon = initialIcon;
         while (true)
         {
@@ -116,17 +160,20 @@ internal sealed class TeapotMavuikaRideState
                 if (clock() >= deadline) return new(presses, MavuikaBoardOutcome.Unconfirmed, presses > 0 && skillPressed);
                 readyFrames = CanStart(icon) ? icon == prior ? readyFrames + 1 : 1 : 0;
                 prior = icon;
-                if (readyFrames >= 2 && clock() + BoardBurstMs + 100 <= deadline) break;
+                // 首组结束时上车动画可能仍显示旧图标。等过已观测到的约 1.5 秒过渡，再决定是否补一组。
+                if (readyFrames >= 2 && clock() >= retryAfter && clock() + BoardBurstMs + 100 <= deadline) break;
                 await delay(100);
             } while (true);
         }
     }
 
-    internal void Reset()
+    internal void Reset(bool keepDismount = false)
     {
         Active = false;
         Volatile.Write(ref _boardProtectionUntil, long.MinValue);
-        _lastFrame = long.MinValue;
+        _lastFrame = _lastIconTick = long.MinValue;
+        if (!keepDismount) _lastDismount = long.MinValue;
+        _arrowSince = null;
         _missingFrames = _boardableFrames = 0;
         _cooldownFrames = 0;
         _lastCooldownFrame = long.MinValue;

@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using BetterGenshinImpact.GameTask.AutoPathing.Model;
+using BetterGenshinImpact.GameTask.AutoPathing.Model.Enum;
 
 namespace BetterGenshinImpact.GameTask.AutoPathing;
 
@@ -32,50 +33,61 @@ internal sealed class TeapotTravelDistance
 
     internal void Invalidate() => Volatile.Write(ref _latest, null);
 
-    // 每帧用同一份定位规划启停。兼容直线只看原启动门槛，必须退出的路段预留启动、移动和确认的行程。
-    internal readonly record struct GroundPlan(double ExitDistance, double StartDistance, double JumpDistance)
+    internal readonly record struct GroundPlan(double ExitDistance, int StartDistance, bool Ordinary = false, bool DynamicJumpExit = false)
     {
-        internal bool NeedsExit(double remaining) => ExitDistance > 0 && remaining <= ExitDistance;
+        // 普通路段按配置启动，确认技能后恢复原停车距离。精细节点始终保留完整制动区。
+        // 已在本帧必须退出的区间，不先切人/上车再撤销。只使用原停车区，不另加切人距离。
+        internal bool StartConflictsWithExit(double remaining) => Ordinary && NeedsExit(remaining);
+        internal bool NeedsExit(double remaining, bool starting = false) =>
+            ExitDistance > 0 && remaining <= ExitDistance && (!starting || !Ordinary || remaining <= StartDistance);
     }
 
     internal GroundPlan PlanGround(string mode, string role, int startupDistance, bool mustExit)
     {
-        if (!mustExit) return new(0, startupDistance, startupDistance);
+        if (!mustExit) return new(0, startupDistance);
         double speed = Volatile.Read(ref _latest)?.ClosingSpeed ?? 0;
         double minimum = TeapotRelayDecisions.ApproachDistance(mode, role);
         if (role is not ("玛薇卡" or TeapotRelayDecisions.Anastasya)) minimum = Math.Min(minimum, Math.Max(6, startupDistance));
-        // 玛薇卡的首次退出可能要重试一次，冰神/希诺宁需要技能切换，瓦雷莎只需松键制动。
         double exitSeconds = role switch
         {
             "玛薇卡" => MavuikaExitSeconds,
             "瓦雷莎" => 0.4,
             _ => 0.7
         };
-        double startSeconds = role switch
-        {
-            "玛薇卡" => 1.0,
-            TeapotRelayDecisions.Anastasya => 1.0,
-            "瓦雷莎" => 0.7,
-            _ => 0.4
-        };
-        // 新上车/疾冲的速度可能显著高于步行，按实际赶路速度的下限预留，而不是拿起步时的慢速外推。
         speed = Math.Max(speed, role == "玛薇卡" ? 40 : 25);
         double exit = Math.Max(minimum, 6 + speed * exitSeconds);
-        double start = Math.Max(startupDistance, exit + speed * startSeconds);
-        return new(exit, start, Math.Max(start, exit + speed * 0.5));
+        return new(exit, startupDistance);
     }
 
     internal GroundPlan PlanGround(string mode, Waypoint current, Waypoint? next, double? nextDistance,
-        string role, int startupDistance, bool sharpTurn)
+        string role, int startupDistance, bool sharpTurn, bool bridge = false)
     {
-        bool mustExit = !TeapotRelayDecisions.CanContinue(mode, current, next, nextDistance) || sharpTurn;
-        return PlanGround(mode, role, startupDistance, mustExit);
+        bool mustExit = sharpTurn || !bridge && !TeapotRelayDecisions.CanContinue(mode, current, next, nextDistance);
+
+        bool ordinary = mode == "连续赶路" && ContinuousTravelDecisions.GroundMove(current.MoveMode) &&
+            TeapotTravelStopDecisions.IsOrdinaryApproach(current);
+        if (!mustExit || !ordinary) return PlanGround(mode, role, startupDistance, mustExit);
+        // 连续赶路普通段只按本点类型决定退出距离，不叠加角色速度、下车动画或切人余量。
+        return new(TeapotRelayDecisions.OrdinaryExitDistance(current), startupDistance, Ordinary: true, DynamicJumpExit: role == "玛薇卡");
     }
 
     // 退出与启动距离独立；连续兼容路点不因进入固定半径而强制下车。
     internal static bool LegacyApproach(string mode, double distance, bool nextHasAction, string avatar, bool continuousApproach) =>
         mode == "精准靠近" && distance < (nextHasAction || avatar == "瓦雷莎" ? 30 : 25) ||
-        mode == "连续赶路" && distance < 40 && continuousApproach;
+        mode == "连续赶路" && distance <= TeapotRelayDecisions.OrdinaryStopDistance && continuousApproach;
+
+    // 上车前的授权不等于起跳时仍有足够行程。只在必须停车的地面段为完整跳飞留出余量，
+    // 不重新套用上车门槛。起步慢速或单帧零位移不能低估骑行速度。
+    internal bool CanStartGroundJump(long now, double exitDistance, out double remaining, bool dynamicExit = false)
+    {
+        bool fresh = TryRead(now, -1, out var sample, out _);
+        remaining = sample?.Distance ?? double.NaN;
+        if (!fresh) return false;
+        double speed = Math.Max(40, sample!.ClosingSpeed);
+        // 上车前的慢速不能代表跳飞后的停车区。普通急转点按骑行速度预留首组跳飞和一帧复核。
+        if (dynamicExit) exitDistance = Math.Max(exitDistance, 6 + speed);
+        return remaining > exitDistance + speed * (MwkFlyJumpDecisions.JumpDurationSeconds + (dynamicExit ? 0.2 : 0));
+    }
 
     // 已经授权并发出第一跳，后续只检查真实停止/制动，不重新检查启动距离和临时旧帧。
     internal bool CanContinueStartedJump(long now, double approachDistance, bool movementEnded) =>

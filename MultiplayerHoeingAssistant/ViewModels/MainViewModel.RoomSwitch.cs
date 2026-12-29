@@ -102,7 +102,7 @@ public partial class MainViewModel
     });
     public RelayCommand CancelAssistantRoomSwitchCommand => new(_ => CancelWaitingAssistantRoomSwitch(),
         _ => RoomSwitchHasPendingRequest && (!RoomSwitchBlocksRoomOperations || IsPreparingPurchaseTarget()));
-    public RelayCommand RecheckAssistantRoomSwitchCommand => new(async _ => await RecheckAssistantRoomSwitchAsync(),
+    public RelayCommand RecheckAssistantRoomSwitchCommand => new(async _ => await RecheckAssistantRoomSwitchAsync(waitForRelease: true),
         _ => !RoomSwitchHasPendingRequest && _unconfirmedRoomSwitch is not null);
     public RelayCommand OpenAssistantRoomsCommand => new(async _ => await EditAssistantRoomsAsync());
     public RelayCommand StopLocalDuringAssistantRoomSwitchCommand => new(async _ =>
@@ -994,14 +994,14 @@ public partial class MainViewModel
     private readonly Dictionary<string, bool> _roomScheduleSuppressed = new(StringComparer.Ordinal);
 
     private async Task<bool> RecheckAssistantRoomSwitchAsync(string? expectedRequestId = null, Func<bool>? stillAuthorized = null,
-        bool keepLocalPurchaseReset = false)
+        bool keepLocalPurchaseReset = false, bool waitForRelease = false)
     {
         if (!await _assistantRoomSwitchGate.WaitAsync(0)) return false;
         var confirmed = false;
         var logRequestId = expectedRequestId;
         try
         {
-            if (_unconfirmedRoomSwitch is not { } record || _config is not { StandaloneMode: false } config
+            if (_disposing || _unconfirmedRoomSwitch is not { } record || _config is not { StandaloneMode: false } config
                 || expectedRequestId is not null && record.RequestId != expectedRequestId
                 || stillAuthorized?.Invoke() == false) return false;
             logRequestId = record.RequestId;
@@ -1017,39 +1017,64 @@ public partial class MainViewModel
             }
             using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             var retainedSource = _signalRClient;
+            var retainedIdentity = retainedSource?.DesktopControlContext;
             ControlRoomPlayersUpdate? retainedSourceSnapshot = null;
-            foreach (var (id, code, address, isTarget) in new[]
-                { (record.OriginalProfileId, record.OriginalRoom, record.ServerUrl, false),
-                  (record.TargetProfileId, record.TargetRoom, targetServer, true) })
+            void RequireCurrentRequest()
             {
-                if (string.IsNullOrEmpty(code) || isTarget && !record.ReadyAttempted) continue;
-                var profile = config.RoomProfiles.SingleOrDefault(p => p.Id == id && p.RoomCode == code
-                    && RoomServerAddress.Same(config.GetRoomServerUrl(p), address));
-                if (profile is null || !RoomServerAddress.TryNormalize(address, out var server))
-                    throw new InvalidOperationException("待核对的服务器或档案已变化");
-                if (stillAuthorized?.Invoke() == false) throw new OperationCanceledException("原网页授权或执行端已变化");
-                await using var probe = new MhaGatewayClient();
-                await probe.ConnectAsync(server, config.BypassSystemProxy, budget.Token);
-                if (stillAuthorized?.Invoke() == false) throw new OperationCanceledException("原网页授权或执行端已变化");
-                var reply = await probe.InvokeCommandAsync("control.roomAccess", new { roomCode = code, password = profile.Password, playerUid = config.PlayerUid }, ct: budget.Token);
-                if (reply.Payload?["success"]?.GetValue<bool>() != true || reply.Payload?["busy"]?.GetValue<bool>() != false
-                    || reply.Payload?["joined"] is null)
-                    throw new InvalidOperationException("房间 " + profile.Name + "（" + server + "）未确认释放批次责任");
-                if (reply.Payload["joined"]!.GetValue<bool>())
+                if (_disposing || stillAuthorized?.Invoke() == false || !ReferenceEquals(config, _config)
+                    || _unconfirmedRoomSwitch != record || !ReferenceEquals(_signalRClient, retainedSource)
+                    || config.PlayerUid != record.Uid || config.StandaloneMode || AssistantRoomHasBatch())
+                    throw new InvalidOperationException("原切房记录、网页授权或执行端已变化");
+            }
+            if (waitForRelease) SetRoomSwitchStatus($"正在核对切房结果：{record.OriginalRoom} → {record.TargetRoom}");
+            // 手动检查时只重读占用状态。每次重新核对两房，不能沿用上次的原房间释放证据。
+            for (var attempt = 1; ; attempt++)
+            {
+                RequireCurrentRequest();
+                retainedSourceSnapshot = null;
+                var waitingForTarget = false;
+                foreach (var (id, code, address, isTarget) in new[]
+                    { (record.OriginalProfileId, record.OriginalRoom, record.ServerUrl, false),
+                      (record.TargetProfileId, record.TargetRoom, targetServer, true) })
                 {
-                    if (isTarget || retainedSource?.CurrentRoomCode != code || !RoomServerAddress.Same(retainedSource.CurrentServerUrl, server)
-                        || await retainedSource.ReadRoomSnapshotAsync(budget.Token) is not { Full: true } snapshot)
-                        throw new InvalidOperationException("房间 " + profile.Name + "（" + server + "）未确认释放成员资格");
+                    if (string.IsNullOrEmpty(code) || isTarget && !record.ReadyAttempted) continue;
+                    var profile = config.RoomProfiles.SingleOrDefault(p => p.Id == id && p.RoomCode == code
+                        && RoomServerAddress.Same(config.GetRoomServerUrl(p), address));
+                    if (profile is null || !RoomServerAddress.TryNormalize(address, out var server))
+                        throw new InvalidOperationException("待核对的服务器或档案已变化");
+                    RequireCurrentRequest();
+                    await using var probe = new MhaGatewayClient();
+                    await probe.ConnectAsync(server, config.BypassSystemProxy, budget.Token);
+                    RequireCurrentRequest();
+                    var reply = await probe.InvokeCommandAsync("control.roomAccess", new { roomCode = code, password = profile.Password, playerUid = config.PlayerUid }, ct: budget.Token);
+                    RequireCurrentRequest();
+                    if (reply.Payload?["success"]?.GetValue<bool>() != true || reply.Payload?["busy"]?.GetValue<bool>() != false
+                        || reply.Payload?["joined"] is null)
+                        throw new InvalidOperationException("房间 " + profile.Name + "（" + server + "）未确认释放批次责任");
+                    if (!reply.Payload["joined"]!.GetValue<bool>()) continue;
+                    if (isTarget)
+                    {
+                        if (!waitForRelease || attempt == 3)
+                            throw new InvalidOperationException($"目标房间「{profile.Name}」仍有同 UID 的未退出会话。请核对其他执行端是否仍在该房间，确认退出后重新检查");
+                        waitingForTarget = true;
+                        SetRoomSwitchStatus($"目标房间「{profile.Name}」仍有未退出会话，正在重新核对（{attempt}/3）");
+                        break;
+                    }
+                    if (retainedSource?.CurrentRoomCode != code || !RoomServerAddress.Same(retainedSource.CurrentServerUrl, server)
+                        || await retainedSource.ReadConfirmedRoomSnapshotAsync(record.Uid, config.ClientInstanceId, budget.Token) is not { } snapshot)
+                        throw new InvalidOperationException($"原房间「{profile.Name}」仍有未退出会话，无法确认是本机原连接");
                     retainedSourceSnapshot = snapshot;
                 }
+                if (!waitingForTarget) break;
+                await Task.Delay(TimeSpan.FromSeconds(2), budget.Token);
             }
             if (IsBgiRunning && (LatestLocalStatus?.HasFreshTaskStatus(DateTimeOffset.UtcNow) != true
                 || LatestLocalStatus is { TaskRunning: true } or { AutoHoeingRunning: true }))
                 throw new InvalidOperationException("本机 BGI 尚未确认空闲；可使用原有停止入口后重新检查");
-            if (retainedSourceSnapshot is not null && retainedSource is not { IsControlRoomReady: true })
+            RequireCurrentRequest();
+            if (retainedSourceSnapshot is not null && (retainedSource is not { IsControlRoomReady: true }
+                || retainedSource.DesktopControlContext != retainedIdentity))
                 throw new InvalidOperationException("原房间连接在核对中改变");
-            if (stillAuthorized?.Invoke() == false || !ReferenceEquals(config, _config) || _unconfirmedRoomSwitch != record)
-                throw new InvalidOperationException("原切房记录、网页授权或执行端已变化");
             if (retainedSourceSnapshot is null && config.ActiveRoomProfileId == record.OriginalProfileId)
                 ClearDepartedRoomOnlineIntent(GetRoomOrchestrationKey(config.ActiveRoomProfile), keepLocalPurchaseReset);
             ClearAssistantRoomSwitchRecord();
@@ -1072,11 +1097,16 @@ public partial class MainViewModel
         }
         catch (Exception ex)
         {
-            SetRoomSwitchStatus("切换结果待核对：" + ex.Message);
+            SetRoomSwitchStatus((confirmed ? "原请求已终止，恢复连接时中断：" : "切换结果待核对：") + ex.Message);
             var result = confirmed ? "原切房请求已确认终止，随后恢复房间连接或刷新状态时中断" : "原切房请求的结果仍待核对";
             AddLog($"[切房上线] {result}（切房请求ID={logRequestId ?? "未取得"}）。{ex.GetType().Name}：{ex.Message}");
         }
-        finally { _assistantRoomSwitchGate.Release(); }
+        finally
+        {
+            _assistantRoomSwitchGate.Release();
+            if (!_disposing && Application.Current?.Dispatcher is { HasShutdownStarted: false } ui)
+                _ = ui.BeginInvoke(new Action(System.Windows.Input.CommandManager.InvalidateRequerySuggested));
+        }
         return confirmed;
     }
 
@@ -1236,6 +1266,18 @@ public partial class MainViewModel
 
     private async Task<bool> TryEditRemoteChuanSanAsync(MainWindow owner, RemoteCenterTarget target)
     {
+        try
+        {
+            var window = await PrepareRemoteChuanSanAsync(owner, target, CancellationToken.None);
+            if (window == null) return false;
+            window.ShowDialog();
+        }
+        catch (Exception ex) { MessageBox.Show(owner, ex.Message, "传三设置"); }
+        return true;
+    }
+
+    private async Task<AssistantRoomProfilesWindow?> PrepareRemoteChuanSanAsync(MainWindow owner, RemoteCenterTarget target, CancellationToken token)
+    {
         var context = CurrentControlContext();
         var machine = target.ForceLocal && string.IsNullOrEmpty(target.MachineId) ? HostMachineIdentity.Current : target.MachineId;
         var instance = target.ClientInstanceId;
@@ -1247,78 +1289,74 @@ public partial class MainViewModel
                 || !target.ForceLocal && (target.MachineId != machine || !RemoteCenterTargets.Contains(target)))
                 throw new InvalidOperationException("执行端已变化，请重新连接后读取传三设置。");
         }
-        try
+        VerifyTarget();
+        var reply = await RequestRemoteCenterAsync(target, "room.chuansan.get", cancellationToken: token, expectedMachineId: machine);
+        token.ThrowIfCancellationRequested();
+        VerifyTarget();
+        if (reply.Status != "ok") throw new InvalidOperationException(reply.Message);
+        if (reply.PayloadJson == null) return null;
+        var view = JsonSerializer.Deserialize<ChuanSanView>(reply.PayloadJson);
+        if (view?.Room is not { RoomType: ControlRoomType.ChuanSan, ChuanSanSettings: not null } room
+            || room.RoomCode != RoomCode || room.Members == null || room.ChuanSanRevision == null)
+            throw new InvalidOperationException("目标端未返回完整的传三设置，请重新读取。");
+        var profile = new AssistantRoomProfile { Id = view.ProfileId, Name = view.Name, RoomCode = room.RoomCode,
+            RoomType = room.RoomType, ServerUrl = _config!.ServerUrl, TeamUids = room.Members.Select(m => m.Uid).ToList() };
+        var window = new AssistantRoomProfilesWindow([profile], profile.Id, () => profile.Id, profile.ServerUrl, uid,
+            async (_, draft, _) =>
+            {
+                VerifyTarget();
+                if (draft.ChuanSanSettings is { } settings)
+                {
+                    var saved = await RequestRemoteCenterAsync(target, "room.chuansan.save", new ChuanSanEdit(profile.Id, settings),
+                        draft.ChuanSanRevision, expectedMachineId: machine);
+                    VerifyTarget();
+                    if (saved.Status != "ok") throw new InvalidOperationException(saved.Message);
+                }
+                return (profile, null);
+            }, _ => { }) { Owner = owner, DataContext = this };
+        async Task<string> RequestSettings(string operation, object? data, string? version, CancellationToken ct)
         {
             VerifyTarget();
-            var reply = await RequestRemoteCenterAsync(target, "room.chuansan.get", expectedMachineId: machine);
+            var result = await RequestRemoteCenterAsync(target, operation, data, version, cancellationToken: ct, expectedMachineId: machine);
             VerifyTarget();
-            if (reply.Status != "ok") throw new InvalidOperationException(reply.Message);
-            if (reply.PayloadJson == null) return false;
-            var view = JsonSerializer.Deserialize<ChuanSanView>(reply.PayloadJson);
-            if (view?.Room is not { RoomType: ControlRoomType.ChuanSan, ChuanSanSettings: not null } room
-                || room.RoomCode != RoomCode || room.Members == null || room.ChuanSanRevision == null)
-                throw new InvalidOperationException("目标端未返回完整的传三设置，请重新读取。");
-            var profile = new AssistantRoomProfile { Id = view.ProfileId, Name = view.Name, RoomCode = room.RoomCode,
-                RoomType = room.RoomType, ServerUrl = _config!.ServerUrl, TeamUids = room.Members.Select(m => m.Uid).ToList() };
-            var window = new AssistantRoomProfilesWindow([profile], profile.Id, () => profile.Id, profile.ServerUrl, uid,
-                async (_, draft, _) =>
-                {
-                    VerifyTarget();
-                    if (draft.ChuanSanSettings is { } settings)
-                    {
-                        var saved = await RequestRemoteCenterAsync(target, "room.chuansan.save", new ChuanSanEdit(profile.Id, settings),
-                            draft.ChuanSanRevision, expectedMachineId: machine);
-                        VerifyTarget();
-                        if (saved.Status != "ok") throw new InvalidOperationException(saved.Message);
-                    }
-                    return (profile, null);
-                }, _ => { }) { Owner = owner, DataContext = this };
-            async Task<string> RequestSettings(string operation, object? data, string? version, CancellationToken ct)
-            {
-                VerifyTarget();
-                var result = await RequestRemoteCenterAsync(target, operation, data, version, cancellationToken: ct, expectedMachineId: machine);
-                VerifyTarget();
-                if (result.Status != "ok") throw new InvalidOperationException(result.Message);
-                return result.PayloadJson ?? "null";
-            }
-            window.ReadRemoteRules = async ct => JsonSerializer.Deserialize<RoomExecutionRules>(await RequestSettings("room.chuansan.rules", null, null, ct));
-            window.SaveRemoteRules = async edit => JsonSerializer.Deserialize<RoomExecutionRuleReply>(await RequestSettings("room.chuansan.rules.save", edit, edit.Revision, CancellationToken.None))
-                ?? throw new InvalidOperationException("未确认传三规则保存结果");
-            window.ReadRemoteChuanSan = async ct =>
-            {
-                var updated = JsonSerializer.Deserialize<ChuanSanView>(await RequestSettings("room.chuansan.get", null, null, ct));
-                if (updated?.ProfileId != profile.Id || updated.Room.RoomCode != room.RoomCode || updated.Room.ChuanSanSettings == null)
-                    throw new InvalidOperationException("目标房间已变化");
-                return updated.Room;
-            };
-            window.SaveRemoteChuanSan = async (settings, revision) =>
-            {
-                await RequestSettings("room.chuansan.save", new ChuanSanEdit(profile.Id, settings), revision, CancellationToken.None);
-                return await window.ReadRemoteChuanSan(CancellationToken.None);
-            };
-            window.PoolExchange = async (request, ct) =>
-            {
-                VerifyTarget();
-                var result = await RequestRemoteCenterAsync(target, "room.chuansan.pool", new ChuanSanPoolEdit(profile.Id, request),
-                    cancellationToken: ct, expectedMachineId: machine);
-                VerifyTarget();
-                return result.Status == "ok" && result.PayloadJson != null
-                    ? JsonSerializer.Deserialize<ChuanSanPoolReply>(result.PayloadJson)! : new(false, result.Message);
-            };
-            var launcher = new HolderLaunchCard(room.RoomCode, profile.ServerUrl, async (request, ct) =>
-            {
-                VerifyTarget();
-                var result = await RequestRemoteCenterAsync(target, "room.chuansan.launch", new ChuanSanLaunchEdit(profile.Id, request),
-                    cancellationToken: ct, expectedMachineId: machine);
-                VerifyTarget();
-                return result.Status == "ok" && result.PayloadJson != null
-                    ? JsonSerializer.Deserialize<HolderLaunchRoomReply>(result.PayloadJson)! : new(Message: result.Message, Accepted: false);
-            }, id => room.Members.FirstOrDefault(m => m.Uid == id)?.Name ?? id);
-            window.ShowRemoteChuanSan(room, target.Label, launcher);
-            window.ShowDialog();
+            if (result.Status != "ok") throw new InvalidOperationException(result.Message);
+            return result.PayloadJson ?? "null";
         }
-        catch (Exception ex) { MessageBox.Show(owner, ex.Message, "传三设置"); }
-        return true;
+        window.ReadRemoteRules = async ct => JsonSerializer.Deserialize<RoomExecutionRules>(await RequestSettings("room.chuansan.rules", null, null, ct));
+        window.SaveRemoteRules = async edit => JsonSerializer.Deserialize<RoomExecutionRuleReply>(await RequestSettings("room.chuansan.rules.save", edit, edit.Revision, CancellationToken.None))
+            ?? throw new InvalidOperationException("未确认传三规则保存结果");
+        window.ReadRemoteChuanSan = async ct =>
+        {
+            var updated = JsonSerializer.Deserialize<ChuanSanView>(await RequestSettings("room.chuansan.get", null, null, ct));
+            if (updated?.ProfileId != profile.Id || updated.Room.RoomCode != room.RoomCode || updated.Room.ChuanSanSettings == null)
+                throw new InvalidOperationException("目标房间已变化");
+            return updated.Room;
+        };
+        window.SaveRemoteChuanSan = async (settings, revision) =>
+        {
+            await RequestSettings("room.chuansan.save", new ChuanSanEdit(profile.Id, settings), revision, CancellationToken.None);
+            return await window.ReadRemoteChuanSan(CancellationToken.None);
+        };
+        window.PoolExchange = async (request, ct) =>
+        {
+            VerifyTarget();
+            var result = await RequestRemoteCenterAsync(target, "room.chuansan.pool", new ChuanSanPoolEdit(profile.Id, request),
+                cancellationToken: ct, expectedMachineId: machine);
+            VerifyTarget();
+            return result.Status == "ok" && result.PayloadJson != null
+                ? JsonSerializer.Deserialize<ChuanSanPoolReply>(result.PayloadJson)! : new(false, result.Message);
+        };
+        var launcher = new HolderLaunchCard(room.RoomCode, profile.ServerUrl, async (request, ct) =>
+        {
+            VerifyTarget();
+            var result = await RequestRemoteCenterAsync(target, "room.chuansan.launch", new ChuanSanLaunchEdit(profile.Id, request),
+                cancellationToken: ct, expectedMachineId: machine);
+            VerifyTarget();
+            return result.Status == "ok" && result.PayloadJson != null
+                ? JsonSerializer.Deserialize<HolderLaunchRoomReply>(result.PayloadJson)! : new(Message: result.Message, Accepted: false);
+        }, id => room.Members.FirstOrDefault(m => m.Uid == id)?.Name ?? id);
+        window.ShowRemoteChuanSan(room, target.Label, launcher);
+        return window;
     }
 
     private async Task EditAssistantRoomsAsync()
@@ -1333,6 +1371,11 @@ public partial class MainViewModel
         if (IsObserverMode && _signalRClient is { } client)
             await RefreshPurchaseMonitorRoomAsync(client, waitForCurrent: true);
         if (!ReferenceEquals(config, _config)) return;
+        CreateRoomProfilesWindow(config).ShowDialog();
+    }
+
+    private AssistantRoomProfilesWindow CreateRoomProfilesWindow(AssistConfig config, bool forMember = false)
+    {
         var window = new AssistantRoomProfilesWindow(config.RoomProfiles.ToList(), config.ActiveRoomProfileId, () => config.LocalRoomProfileId,
             config.ServerUrl, config.PlayerUid,
             (selected, draft, create) => SaveAssistantRoomProfileAsync(config, selected, draft, create),
@@ -1350,11 +1393,11 @@ public partial class MainViewModel
                 var password = viaMembership ? SavedCredentialsForServer(config, server).FirstOrDefault(credential => credential.RoomCode == code)?.Password
                     ?? throw new RoomProfileEditRejectedException("此房间的本机凭据已变化，请重新查询") : null;
                 return AssistantRoomOwnership.DeleteAsync(server, config.PlayerUid, code, config.BypassSystemProxy, password);
-            }, config.StandaloneMode ? null : (server, code, password, ct) =>
+            }, config.StandaloneMode || forMember ? null : (server, code, password, ct) =>
             {
                 VerifyAssistantRoomProfileEditable(config);
                 return AssistantRoomOwnership.ReadMemberRoomAsync(server, config.PlayerUid, code, password, config.BypassSystemProxy, ct);
-            }, config.StandaloneMode ? null : (profile, server, info) =>
+            }, config.StandaloneMode || forMember ? null : (profile, server, info) =>
             {
                 var code = profile.RoomCode;
                 var password = profile.Password;
@@ -1399,7 +1442,7 @@ public partial class MainViewModel
             VerifyTarget();
             return AssistantRoomOwnership.ManageChuanSanPoolAsync(server, config.BypassSystemProxy, request, VerifyTarget, ct);
         };
-        window.ShowDialog();
+        return window;
     }
 
     private static bool MatchesSavedPurchaseRoom(AssistConfig config, AssistantRoomProfile profile, string server, string code, string password) =>

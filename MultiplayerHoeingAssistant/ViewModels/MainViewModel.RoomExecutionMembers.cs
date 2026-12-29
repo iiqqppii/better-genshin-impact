@@ -3,12 +3,21 @@ using Mistletoe.Shared;
 using MultiplayerHoeingAssistant.Models;
 using MultiplayerHoeingAssistant.Services;
 using MultiplayerHoeingAssistant.Services.Gateway;
+using MultiplayerHoeingAssistant.Views;
 
 namespace MultiplayerHoeingAssistant.ViewModels;
 
 public partial class MainViewModel
 {
     private readonly HashSet<string> _memberSettingsRequests = [];
+    // 成员请求的内容是网关中的 JSON 字符串，不嵌入 HTML。保留中文线路名，避免每个字扩成六个字符。
+    private static readonly JsonSerializerOptions RouteRequestOptions = new()
+    {
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
+    internal static string SerializeMemberChange(RoomExecutionChange change) => change.Changes.Count > 64
+        ? JsonSerializer.Serialize(change, RouteRequestOptions) : JsonSerializer.Serialize(change);
 
     private void WireRoomExecutionSettings(SignalRClient client)
     {
@@ -39,11 +48,17 @@ public partial class MainViewModel
             throw new InvalidOperationException("成员离线或实例未确认，未读取个人设置");
         var context = CurrentControlContext();
         var connection = client.DesktopControlContext;
+        var monitor = IsObserverMode ? (System.Windows.Application.Current?.MainWindow as MainWindow)?.ActiveMistletoe.RemoteTarget : null;
+        var monitorInstance = monitor?.ClientInstanceId;
+        var monitorMachine = monitor?.MachineId;
         var instance = member.ClientInstanceId;
         var machine = member.MachineId;
         void Verify()
         {
             if (!ReferenceEquals(config, _config) || CurrentControlContext() != context || !ReferenceEquals(client, _signalRClient)
+                || IsObserverMode && (monitor is not { Online: true } || monitor.ClientInstanceId != monitorInstance || monitor.MachineId != monitorMachine
+                    || (System.Windows.Application.Current?.MainWindow as MainWindow)?.ActiveMistletoe.RemoteTarget != monitor
+                    || !monitor.ForceLocal && !RemoteCenterTargets.Contains(monitor))
                 || !client.IsControlRoomReady || connection != client.DesktopControlContext || !Members.Contains(member)
                 || !member.IsActiveRoomMember || !member.Online || member.ClientInstanceId != instance || member.MachineId != machine
                 || query.RoomCode != RoomCode || change != null && change.Instance != instance
@@ -56,11 +71,14 @@ public partial class MainViewModel
         if (rules == null || rules.RoomType != query.RoomType) throw new InvalidOperationException("房间设置版本不支持或房型不符");
         var request = new RoomMemberSettingsRequest(change?.OperationId ?? Guid.NewGuid().ToString("N"), RoomCode,
             query.Uid, instance, machine, rules.Registration, change == null ? "read" : "save",
-            change == null ? JsonSerializer.Serialize(query) : JsonSerializer.Serialize(change));
+            change == null ? JsonSerializer.Serialize(query) : SerializeMemberChange(change));
+        if (request.Payload.Length > 65536)
+            return new("rejected", "本次线路修改超过成员转发上限，未发送。请缩小筛选范围后再保存。");
         var result = await client.RequestMemberSettingsAsync(request, token);
         Verify();
         if (result.Status != "ok" || result.Payload == null) return new(result.Status, result.Message ?? "执行端未确认");
         var response = JsonSerializer.Deserialize<RoomExecutionResult>(result.Payload);
+        if (response is { Status: not "ok", Snapshot: null }) return response;
         if (response?.Snapshot is not { } snapshot || snapshot.InstanceId != instance || snapshot.Uid != query.Uid
             || snapshot.RoomCode != query.RoomCode || snapshot.Values.RoomType != query.RoomType
             || query.GroupName != null && snapshot.Values.Group != query.GroupName)
@@ -100,7 +118,7 @@ public partial class MainViewModel
             if (!Current()) throw new InvalidOperationException("成员连接已变化");
             result = await TransferRoomExecutionAsync(profile, query, write, CancellationToken.None, Current);
             if (result.Snapshot is { } snapshot)
-                result = result with { Snapshot = snapshot with { Groups = snapshot.Bindings.Length == 0 ? snapshot.Groups : snapshot.Groups.Where(snapshot.Bindings.Contains).ToArray() } };
+                result = result with { Snapshot = snapshot with { Groups = snapshot.Groups.Where(snapshot.Bindings.Contains).ToArray() } };
         }
         catch (Exception ex)
         {
