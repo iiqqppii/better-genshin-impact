@@ -16,7 +16,7 @@ public class ServantRestartTests
         Cv2.Rectangle(image, new Rect(1000, 999, 110, 4), pink, -1);
         Cv2.Rectangle(image, new Rect(1000, 1016, 110, 4), pink, -1);
         image.Set(1003, 1050, new Vec3b(138, 140, 255));
-        Assert.Equal(100d, ServantBondDetector.Read(image, false));
+        Assert.Equal(75d, ServantBondDetector.Read(image, false));
     }
 
     [Fact]

@@ -241,7 +241,7 @@ public class ServantDetectionTests
         var pink = new Scalar(138, 140, 255);
         Cv2.Rectangle(image, new Rect(1000, 999, 110, 4), pink, -1);
         Cv2.Rectangle(image, new Rect(1000, 1016, 110, 4), pink, -1);
-        Assert.Equal(100d, ServantBondDetector.Read(image, false, buffers));
+        Assert.Equal(75d, ServantBondDetector.Read(image, false, buffers));
         image.SetTo(Scalar.All(0));
         Assert.Equal(0d, ServantBondDetector.Read(image, true, buffers));
         Assert.Null(ServantBondDetector.Read(image, false, buffers));

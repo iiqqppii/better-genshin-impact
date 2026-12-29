@@ -5,16 +5,18 @@ namespace BetterGenshinImpact.GameTask.AutoFight.Servant;
 
 internal static class ServantBondDetector
 {
-    // CaptureContent 已归一到 1080p。横条在右侧斜角之前结束，斜角不计入长度。
-    private const int Left = 810, Right = 1110;
+    // CaptureContent 已归一到 1080p。水平段覆盖 [810,1110)，满契时左侧两条斜边在 x≈803 相接。
+    private const int Left = 803, Right = 1110;
+    private const int Shoulder = 810 - Left;
     private const int Width = Right - Left;
     private const int LowBondWidth = 37;
     private static readonly Scalar LowerRgb = new(252, 120, 120);
     private static readonly Scalar UpperRgb = new(255, 160, 160);
     private static readonly int[] RingOffsets = BuildRingOffsets();
 
-    // 只校准低契分界，收契阈值和专武增契仍使用原来的百分比换算。
-    private static double ToPercent(double width) => Math.Min(200, width * 200 / 220);
+    // 1080p 实测：从零契连续触发专武，25%、50%、75% 的水平段分别为 30、70、110px。
+    // 右端斜角占 10px。无色带时没有斜角补偿，铺满两端时另行判断。
+    private static double ToPercent(double width) => width <= 0 ? 0 : (width + 10) * 25 / 40;
 
     public static bool IsLow(double? bond) => bond <= ToPercent(LowBondWidth);
 
@@ -81,8 +83,10 @@ internal static class ServantBondDetector
         Span<int> lower = stackalloc int[Width];
         for (int x = 0; x < Width; x++)
         {
-            upper[x] = Height(mask, x, 0, 7);   // y = 998..1004
-            lower[x] = Height(mask, x, 16, 23); // y = 1014..1020
+            // 水平段刚铺满时约为 194%。拐角从 x=810 开始内收一行，此后逐列沿斜边采样。
+            int inset = Math.Max(0, Shoulder + 1 - x);
+            upper[x] = Height(mask, x, inset, 7 + inset);
+            lower[x] = Height(mask, x, 16 - inset, 23 - inset);
         }
 
         var top = Band(upper);
@@ -103,6 +107,9 @@ internal static class ServantBondDetector
         }
         if (filled > Math.Max(2, a.Length * 0.1) || overflow > a.Length * 0.25) return null;
 
+        // 尖端不足完整的色带厚度，允许一列混色。只有上下两条都到达尖端才记满契。
+        if (a.Start <= 1 && b.Start <= 1) return 200;
+
         double upperWidth = a.Length, lowerWidth = b.Length;
         if (!calibrated.IsEmpty)
         {
@@ -119,7 +126,7 @@ internal static class ServantBondDetector
     private static double? RefineWidth(ReadOnlySpan<Vec3b> rgb, int edge, int end, int firstRow, int endRow)
     {
         const int radius = 4, sample = 3;
-        if (edge < radius + sample || edge + radius + sample > end) return null;
+        if (edge < Shoulder + radius + sample || edge + radius + sample > end) return null;
 
         double Redness(ReadOnlySpan<Vec3b> pixels, int x)
         {

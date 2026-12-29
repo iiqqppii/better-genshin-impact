@@ -113,11 +113,12 @@ public class ServantTests
     [Theory]
     [InlineData(0, 5d, false)]
     [InlineData(0, 5.01, true)]
-    [InlineData(30, 10d, true)]
-    [InlineData(30.01, 25d, true)]
-    [InlineData(37d * 200 / 220, 5d, false)]
-    [InlineData(37d * 200 / 220, 5.01, true)]
-    [InlineData(37.01 * 200 / 220, 25d, false)]
+    [InlineData(25, 10d, true)]
+    [InlineData(29.375, 5d, false)] // 37px
+    [InlineData(29.375, 5.01, true)]
+    [InlineData(29.38125, 25d, false)] // 37.01px
+    [InlineData(30, 10d, false)] // 38px
+    [InlineData(30.01, 25d, false)]
     [InlineData(0, null, false)]
     public void LowBondBurstOnlyAtMainBoundary(double bond, double? seconds, bool burst)
     {
@@ -603,8 +604,9 @@ public class ServantTests
 
     [Theory]
     [InlineData(0, 25, nameof(Phase.Search))]
-    [InlineData(5, 25, nameof(Phase.Search))]
-    [InlineData(6, 25, nameof(Phase.Search))]
+    [InlineData(4, 25, nameof(Phase.Search))]
+    [InlineData(5, 25, nameof(Phase.High))]
+    [InlineData(6, 25, nameof(Phase.High))]
     [InlineData(9, 25, nameof(Phase.High))]
     [InlineData(5, 151, nameof(Phase.High))]
     [InlineData(5, 150, nameof(Phase.Probe))]
@@ -652,7 +654,8 @@ public class ServantTests
 
     [Theory]
     [InlineData(45, false)]
-    [InlineData(31, true)]
+    [InlineData(31, false)]
+    [InlineData(29, true)]
     [InlineData(5, true)]
     public void LateWeaponGainInterruptsHighAttackOrSearchAndUsesTheConfirmedSkill(double bond, bool low)
     {
@@ -862,9 +865,9 @@ public class ServantTests
 
     [Theory]
     [InlineData(80, 0)]
-    [InlineData(37.01 * 200 / 220, 0)]
-    [InlineData(37d * 200 / 220, 3)]
-    [InlineData(30, 3)]
+    [InlineData(29.38125, 0)]
+    [InlineData(29.375, 3)]
+    [InlineData(30, 0)]
     public void MissAlwaysChecksThenImmediatelyRetriesReadySkill(double bond, int expectedDrops)
     {
         var f = new Fight();
@@ -885,7 +888,7 @@ public class ServantTests
 
     [Theory]
     [InlineData(80, "高契普攻结束未减契")]
-    [InlineData(30, "低契索敌失败")]
+    [InlineData(29, "低契索敌失败")]
     public void MissDuringWeaponCooldownChecksAndRetriesWithoutAnotherCharge(double bond, string reason)
     {
         var f = new Fight();
@@ -933,7 +936,7 @@ public class ServantTests
     public void SearchRequiresTwoRealTurnsBeforeHandoff()
     {
         var f = new Fight();
-        f.ToProbe(30);
+        f.ToProbe(29);
         f.Until(Phase.Search);
         foreach (int angle in new[] { 134, 135, 180 })
         {
@@ -1086,7 +1089,7 @@ public class ServantTests
         Cv2.Rectangle(image, new Rect(1000, 999, 110, 4), pink, -1);
         Assert.Null(ServantBondDetector.Read(image, false));
         Cv2.Rectangle(image, new Rect(1000, 1016, 110, 4), pink, -1);
-        Assert.Equal(100d, ServantBondDetector.Read(image, false));
+        Assert.Equal(75d, ServantBondDetector.Read(image, false));
     }
 
     [Theory]

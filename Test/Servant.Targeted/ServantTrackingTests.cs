@@ -116,7 +116,7 @@ public class ServantTrackingTests
     }
 
     [Theory]
-    [InlineData(30)]
+    [InlineData(29)]
     [InlineData(80)]
     public void ProbeSearchAndHighAttackDoNotUseNormalWindow(double bond)
     {
@@ -230,6 +230,88 @@ public class ServantTrackingTests
         Cv2.Rectangle(image, new Rect(1082, 964, 20, 6), color, -1);
     }
 
+    [Fact]
+    public void WeaponFromEmptyGivesThreeSeparateGainsOf25()
+    {
+        var run = new Run("attack(2)");
+        using var image = Screen();
+        Assert.Equal(0, run.Read(ServantBondDetector.Read(image, false)).Bond);
+        Icon(image, Pink);
+        int[] widths = [30, 70, 110];
+        for (int i = 0; i < widths.Length; i++)
+        {
+            Bars(image, widths[i], widths[i], Pink);
+            run.Now += 100;
+            var frame = run.Read(ServantBondDetector.Read(image, false));
+            Assert.Equal(25d * (i + 1), frame.Bond);
+            Assert.Equal(i + 1, frame.Increases);
+            Assert.Equal(run.Now, frame.WeaponGainAt);
+        }
+    }
+
+    private static void FullBar(Mat image, int slopeColumns)
+    {
+        Bars(image, 300, 300, Pink);
+        for (int i = 1; i <= slopeColumns; i++)
+        {
+            Cv2.Rectangle(image, new Rect(810 - i, 1002 + i, 1, 4), Pink, -1);
+            Cv2.Rectangle(image, new Rect(810 - i, 1015 - i, 1, 4), Pink, -1);
+        }
+    }
+
+    [Theory]
+    [InlineData(0, 193.75)]
+    [InlineData(2, 195)]
+    [InlineData(7, 200)]
+    public void FullRequiresBothSlopingEdgesToReachTheTip(int columns, double expected)
+    {
+        using var image = Screen();
+        FullBar(image, columns);
+        Assert.Equal(expected, ServantBondDetector.Read(image, false));
+        Icon(image, Pink);
+        var bond = ServantBondDetector.Read(image, false);
+        Assert.Equal(expected, bond);
+        Assert.Equal(expected == 200, new Run("attack(2)").Read(bond).FullBondSince(0));
+    }
+
+    [Fact]
+    public void APartiallyObscuredTipCannotTurnOneCompleteEdgeIntoFullBond()
+    {
+        using var image = Screen();
+        Icon(image, Pink);
+        FullBar(image, 7);
+        Cv2.Rectangle(image, new Rect(803, 1011, 7, 9), Scalar.All(0), -1);
+        Assert.Null(ServantBondDetector.Read(image, false));
+    }
+
+    [Fact]
+    public void SixHitsFromFullResetTheNormalAttackTimerOnEveryDecrease()
+    {
+        using var image = Screen();
+        Icon(image, Pink);
+        FullBar(image, 7);
+        var full = ServantBondDetector.Read(image, false);
+        Assert.Equal(200d, full);
+        var run = new Run("attack(2)");
+        Assert.Equal(Checkpoint.OpeningComplete, run.Advance(110, full));
+        Assert.Equal(Checkpoint.None, run.Advance(500, full));
+        long lastFull = run.Now;
+        // 各次命中的上下红条长度取自 1080p 连续截图，每次消耗当前契量的 7.5%。
+        int[] widths = [286, 264, 243, 224, 207, 190];
+        for (int i = 0; i < widths.Length; i++)
+        {
+            Cv2.Rectangle(image, new Rect(800, 998, 310, 23), Scalar.All(0), -1);
+            Bars(image, widths[i], widths[i], Pink);
+            var bond = ServantBondDetector.Read(image, false);
+            Assert.InRange(Math.Abs(bond!.Value - 200 * Math.Pow(0.925, i + 1)), 0, 0.5);
+            Assert.Equal(Checkpoint.None, run.Advance(500, bond));
+            var frame = run.Read(bond);
+            Assert.Equal(i + 1, frame.Decreases);
+            Assert.Equal(lastFull, frame.FullBondAt);
+            Assert.Null(frame.QuietThrough);
+        }
+    }
+
     [Theory]
     [InlineData(35, 35, true)]
     [InlineData(36, 38, true)]
@@ -242,7 +324,7 @@ public class ServantTrackingTests
         Icon(image, Pink);
         Bars(image, top, bottom, Pink);
         var bond = ServantBondDetector.Read(image, false);
-        Assert.Equal((top + bottom) / 2d * 200 / 220, bond!.Value, 5);
+        Assert.Equal(((top + bottom) / 2d + 10) * 0.625, bond!.Value, 5);
 
         var sampler = new ServantStatusSampler<int>(null, _ => SkillCdState.Cooldown,
             _ => BurstReadyState.Ready, _ => 10);
@@ -259,9 +341,9 @@ public class ServantTrackingTests
     public void OnePixelCrossingChangesOnlyLowBondClassification(int start, int end, bool low)
     {
         var run = new Run("a(0.2)");
-        run.Read(start * 200d / 220);
+        run.Read((start + 10) * 0.625);
         run.Now += 30;
-        var frame = run.Read(end * 200d / 220);
+        var frame = run.Read((end + 10) * 0.625);
         Assert.Equal(low, frame.IsLowBond);
         Assert.Equal(0, frame.Increases);
         Assert.Equal(0, frame.Decreases);
@@ -291,11 +373,11 @@ public class ServantTrackingTests
         using var image = Screen();
         Bars(image, 110, 110, Shifted);
         Icon(image, Shifted);
-        Assert.Equal(100d, ServantBondDetector.Read(image, false));
+        Assert.Equal(75d, ServantBondDetector.Read(image, false));
         Cv2.Rectangle(image, new Rect(1070, 945, 44, 44), Scalar.All(0), -1);
         Assert.Equal(0d, ServantBondDetector.Read(image, false));
         Bars(image, 110, 110, Pink);
-        Assert.Equal(100d, ServantBondDetector.Read(image, false));
+        Assert.Equal(75d, ServantBondDetector.Read(image, false));
     }
 
     [Fact]
@@ -319,7 +401,7 @@ public class ServantTrackingTests
         using var image = Screen();
         Icon(image, Shifted);
         Bars(image, 110, 110, Pink);
-        Assert.Equal(100d, ServantBondDetector.Read(image, false));
+        Assert.Equal(75d, ServantBondDetector.Read(image, false));
         Cv2.Rectangle(image, new Rect(1000, 1016, 110, 4), Scalar.All(0), -1);
         Assert.Null(ServantBondDetector.Read(image, false));
     }
@@ -335,7 +417,7 @@ public class ServantTrackingTests
         Cv2.Rectangle(image, new Rect(1000, 1016, 110, 3), new Scalar(138, 113, 238), -1);
         Cv2.Rectangle(image, new Rect(1030, 1000, 2, 2), Scalar.All(0), -1);
         Cv2.Rectangle(image, new Rect(1060, 1018, 30, 1), Scalar.All(0), -1);
-        Assert.Equal(100d, ServantBondDetector.Read(image, false));
+        Assert.Equal(75d, ServantBondDetector.Read(image, false));
     }
 
     [Fact]
@@ -347,7 +429,7 @@ public class ServantTrackingTests
         var tracker = new ServantObservation();
         ServantFrame Observe(long now) => tracker.Observe(now, ServantBondDetector.Read(image, false),
             false, SkillCdState.Ready, BurstReadyState.Ready);
-        Assert.Equal(100d, Observe(0).Bond);
+        Assert.Equal(75d, Observe(0).Bond);
 
         // 上线左段变暗，下线左段被遮挡。截取固定颜色时两条看起来都只剩 70 像素。
         Cv2.Rectangle(image, new Rect(1000, 999, 40, 4), Shifted, -1);
@@ -383,10 +465,10 @@ public class ServantTrackingTests
         using var image = Screen();
         Bars(image, 220, 220, Pink);
         Cv2.Circle(image, new Point(1092, 967), 16, new Scalar(71, 75, 236), 2);
-        Assert.Equal(200d, ServantBondDetector.Read(image, false));
+        Assert.Equal(143.75, ServantBondDetector.Read(image, false));
         Cv2.Rectangle(image, new Rect(1070, 945, 44, 44), Scalar.All(0), -1);
         Cv2.Circle(image, new Point(1092, 967), 8, Shifted, -1);
-        Assert.Equal(200d, ServantBondDetector.Read(image, false));
+        Assert.Equal(143.75, ServantBondDetector.Read(image, false));
     }
 
     [Fact]
@@ -434,6 +516,6 @@ public class ServantTrackingTests
         Bars(image, 110, 111, Pink);
         Cv2.Rectangle(image, new Rect(845, 998, 60, 23), Pink, -1);
         image.Set(999, 1000, new Vec3b(0, 0, 0));
-        Assert.Equal((109.75 + 111) / 2 * 200 / 220, ServantBondDetector.Read(image, false)!.Value, 5);
+        Assert.Equal(75.234375, ServantBondDetector.Read(image, false)!.Value, 5);
     }
 }
