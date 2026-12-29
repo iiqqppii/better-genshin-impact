@@ -4,6 +4,7 @@
              xmlns:i18n="clr-namespace:BetterGenshinImpact.Service.I18n"
              xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml">
     <UserControl.Resources>
+        <BooleanToVisibilityConverter x:Key="ShowWhenEnabled" />
         <Style x:Key="ValueBox" TargetType="ui:NumberBox" BasedOn="{StaticResource {x:Type ui:NumberBox}}">
             <Setter Property="Width" Value="110" />
             <Setter Property="DockPanel.Dock" Value="Right" />
@@ -31,6 +32,15 @@
             </StackPanel>
         </DockPanel>
         <StackPanel IsEnabled="{Binding ServantEnabled}">
+            <DockPanel Margin="0,8,0,0" Visibility="{Binding ServantEnabled, Converter={StaticResource ShowWhenEnabled}}">
+                <ui:ToggleSwitch DockPanel.Dock="Right" Margin="12,0,0,0" VerticalAlignment="Center"
+                                 IsChecked="{Binding ServantReuseDetection, Mode=TwoWay}" />
+                <StackPanel>
+                    <ui:TextBlock Text="{i18n:T 跨战斗复用仆人检测线程}" />
+                    <ui:TextBlock TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                  Text="{i18n:T '战斗结束后休眠，期间不截图、不识别。10 分钟内再次使用特化会唤醒线程，战斗结束后重新计时。超时自动释放。'}" />
+                </StackPanel>
+            </DockPanel>
             <DockPanel Margin="0,8,0,0">
                 <ui:ToggleSwitch DockPanel.Dock="Right" VerticalAlignment="Center"
                                  IsChecked="{Binding ServantCheckActiveAvatar, Mode=TwoWay}" />

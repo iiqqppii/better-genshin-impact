@@ -7,6 +7,7 @@ namespace BetterGenshinImpact.GameTask.AutoFight;
 public partial class AutoFightConfig
 {
     [ObservableProperty] private bool _servantEnabled;
+    [ObservableProperty] private bool _servantReuseDetection;
     [ObservableProperty] private bool _servantCheckActiveAvatar = true;
     [ObservableProperty] private bool _servantCollectOpening;
     [ObservableProperty] private int _servantCollectBelow = 60;
@@ -28,5 +29,5 @@ public partial class AutoFightConfig
         (int)Math.Round(Math.Clamp(ServantBeforeCheck, 0, 10) * 1000),
         Math.Clamp(ServantTurnDegrees, 1, 180), ServantCheckActiveAvatar,
         (int)Math.Round(Math.Clamp(ServantChargeDelay, 0, 10) * 1000),
-        Math.Clamp(ServantSkipCheckMaxVotes, 0, 4));
+        Math.Clamp(ServantSkipCheckMaxVotes, 0, 4), ServantEnabled && ServantReuseDetection);
 }

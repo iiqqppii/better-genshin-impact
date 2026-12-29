@@ -8,7 +8,7 @@ internal sealed class ServantStatusSampler<TFrame>(Func<TFrame, bool>? isActive,
     Func<TFrame, SkillCdState> readSkill, Func<TFrame, BurstReadyState> readBurst,
     Func<TFrame, double> readSeconds)
 {
-    private const int IntervalMs = 500;
+    internal const int IntervalMs = 500;
     private long _next;
     private bool? _active;
 
@@ -31,12 +31,14 @@ internal sealed class ServantStatusSampler<TFrame>(Func<TFrame, bool>? isActive,
         SampledAt = null;
     }
 
-    public void Sample(long now, TFrame frame, double? bond, bool readCooldown, bool fast)
+    public void Sample(long now, TFrame frame, double? bond, bool readCooldown, bool fast,
+        Action<bool>? avatarChecked = null)
     {
         if (now < _next) return;
         _next = now + IntervalMs;
         Reset();
         _active = isActive?.Invoke(frame) ?? true;
+        avatarChecked?.Invoke(Active);
         if (!Active) return;
 
         SampledAt = now;

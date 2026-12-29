@@ -18,15 +18,33 @@ internal static class ServantBondDetector
 
     public static bool IsLow(double? bond) => bond <= ToPercent(LowBondWidth);
 
+    internal sealed class Buffers : IDisposable
+    {
+        internal readonly Mat Rgb = new(), Mask = new(), Icon = new();
+
+        public void Dispose()
+        {
+            Rgb.Dispose();
+            Mask.Dispose();
+            Icon.Dispose();
+        }
+    }
+
     public static double? Read(Mat image, bool red)
     {
+        using var buffers = new Buffers();
+        return Read(image, red, buffers);
+    }
+
+    internal static double? Read(Mat image, bool red, Buffers buffers)
+    {
         using var crop = new Mat(image, new Rect(Left, 998, Width, 23));
-        using var rgb = new Mat();
-        using var mask = new Mat();
+        var rgb = buffers.Rgb;
+        var mask = buffers.Mask;
         Cv2.CvtColor(crop, rgb, ColorConversionCodes.BGR2RGB);
         // 只在 OpenCV 新建的连续输出上取 Span，原始截图可能有行间填充或是 BGRA。
         var pixels = rgb.AsSpan<Vec3b>();
-        var color = IconColor(image);
+        var color = IconColor(image, buffers.Icon);
         if (color is { } c)
         {
             // 图标内部和细线的混色程度不同。放宽亮度容差，保留红色相对绿、蓝的优势。
@@ -190,10 +208,9 @@ internal static class ServantBondDetector
     }
 
     // 右上角禁疗图标。外圈只验证图标是否存在，采色严格限制在半径 11px 的内部。
-    private static Vec3b? IconColor(Mat image)
+    private static Vec3b? IconColor(Mat image, Mat icon)
     {
         using var crop = new Mat(image, new Rect(1092 - 19, 967 - 19, 39, 39));
-        using var icon = new Mat();
         Cv2.CvtColor(crop, icon, ColorConversionCodes.BGR2RGB);
         var pixels = icon.AsSpan<Vec3b>();
         int arcs = 0;

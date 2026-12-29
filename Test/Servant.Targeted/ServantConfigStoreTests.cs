@@ -38,6 +38,7 @@ public sealed class ServantConfigStoreTests : IDisposable
         Assert.False(original.ArlecchinoAutoEnabled);
         Assert.Equal(70, original.QiKong);
         Assert.True(original.ServantEnabled);
+        Assert.False(original.ServantReuseDetection);
         Assert.Equal(47, original.ServantCollectBelow);
         Assert.Equal("attack(1)", original.ServantNormal);
         Assert.Equal(0.6, original.ServantChargeDelay);
@@ -46,9 +47,11 @@ public sealed class ServantConfigStoreTests : IDisposable
     [Fact]
     public void GlobalAndGroupFilesAreIndependentAndNeverOverrideOriginalSwitch()
     {
-        var current = new AutoFightConfig { ServantEnabled = true, ServantChargeDelay = 0.35, ServantSkipCheckMaxVotes = 2 };
+        var current = new AutoFightConfig { ServantEnabled = true, ServantChargeDelay = 0.35, ServantSkipCheckMaxVotes = 2, ServantReuseDetection = true };
         var snapshot = _store.Snapshot(current);
         current.ServantEnabled = false;
+        Assert.False(current.CreateServantOptions(Assert.Fail).ReuseDetection);
+        current.ServantReuseDetection = false;
         current.ServantChargeDelay = 0;
         current.ServantSkipCheckMaxVotes = 0;
         _store.Save(_root, snapshot);
@@ -56,10 +59,12 @@ public sealed class ServantConfigStoreTests : IDisposable
         var loaded = new AutoFightConfig { ArlecchinoAutoEnabled = true };
         _store.Load(_root, loaded);
         Assert.True(loaded.ServantEnabled);
+        Assert.True(loaded.CreateServantOptions(Assert.Fail).ReuseDetection);
         Assert.Equal(350, loaded.CreateServantOptions(Assert.Fail).ChargeDelayMs);
         Assert.Equal(2, loaded.CreateServantOptions(Assert.Fail).SkipCheckMaxVotes);
         _store.Load(_root, loaded, "组 A");
         Assert.False(loaded.ServantEnabled);
+        Assert.False(loaded.ServantReuseDetection);
         Assert.True(loaded.ArlecchinoAutoEnabled);
         Assert.Equal(0, loaded.CreateServantOptions(Assert.Fail).ChargeDelayMs);
         Assert.Equal(0, loaded.CreateServantOptions(Assert.Fail).SkipCheckMaxVotes);

@@ -21,6 +21,7 @@ internal sealed class ServantSession : IDisposable
     private ServantVotes? _votes;
     private readonly ServantCombat _combat;
     private readonly ServantMonitor _monitor;
+    private readonly bool _reuseDetection;
     private readonly long _fightDeadline;
     private readonly CancellationTokenSource _stop;
     private readonly object _input = new();
@@ -42,6 +43,7 @@ internal sealed class ServantSession : IDisposable
         _fightDeadline = Environment.TickCount64 + timeoutSeconds * 1000L;
         _combat = new ServantCombat(options, Send, action => Logger.LogInformation("仆人特化 {Action}", action));
         _monitor = new ServantMonitor(avatar, options.CheckActiveAvatar) { ReadCooldown = true };
+        _reuseDetection = options.ReuseDetection;
         _stop = CancellationTokenSource.CreateLinkedTokenSource(token);
     }
 
@@ -114,7 +116,7 @@ internal sealed class ServantSession : IDisposable
         if (_worker == null)
         {
             Logger.LogInformation("仆人特化已启动，开始检测生命之契");
-            _worker = Task.Run(() => _monitor.Run(_stop.Token));
+            _worker = _monitor.StartAsync(_reuseDetection, _stop.Token);
         }
         try
         {
@@ -233,7 +235,7 @@ internal sealed class ServantSession : IDisposable
     public void Dispose()
     {
         _stop.Cancel();
-        _worker?.GetAwaiter().GetResult();
-        _stop.Dispose();
+        try { _worker?.GetAwaiter().GetResult(); }
+        finally { _stop.Dispose(); }
     }
 }
