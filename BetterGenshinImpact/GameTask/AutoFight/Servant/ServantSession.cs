@@ -31,6 +31,9 @@ internal sealed class ServantSession : IDisposable
     private long? _waitingSince;
     private long _nextWarning;
     private volatile bool _returned;
+    private volatile TaskCompletionSource? _distanceReturn;
+    // 普攻让出按键后，后台 MoveTo 可能还没开始。这段时间同样不能执行或跳过 check。
+    private bool Returning => AutoFightTask.IsReturningToFightPoint || _distanceReturn?.Task.IsCompletedSuccessfully == true;
     private Checkpoint _checkpoint;
     private Phase _checkFrom;
     private bool Stopped => _stop.IsCancellationRequested || AutoFightTask.FightEndTotoly;
@@ -87,7 +90,7 @@ internal sealed class ServantSession : IDisposable
 
     public bool TrySkipCheck()
     {
-        if (_votes == null || Stopped || AutoFightTask.IsReturningToFightPoint) return false;
+        if (_votes == null || Stopped || Returning) return false;
         var votes = _votes.CountAt(Environment.TickCount64);
         if (!_checksDue.TrySkip(_checkpoint, votes, _skipCheckMaxVotes)) return false;
         _returned = false;
@@ -96,7 +99,22 @@ internal sealed class ServantSession : IDisposable
         return true;
     }
 
-    public void InterruptForReturn()
+    // 每场只有一个测距循环。请求跨 TXT check 保留，直到普攻交接或回点任务取消。
+    public Task WaitForNormalAttackAsync(CancellationToken token)
+    {
+        lock (_input)
+        {
+            _distanceReturn = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            return _distanceReturn.Task.WaitAsync(token);
+        }
+    }
+
+    public void FinishDistanceReturn()
+    {
+        lock (_input) _distanceReturn = null;
+    }
+
+    private void InterruptForReturn()
     {
         lock (_input)
         {
@@ -145,7 +163,7 @@ internal sealed class ServantSession : IDisposable
                     if (frame?.Time <= start) frame = null;
                     ReportWaiting(now, frame);
                     var previous = _combat.Current;
-                    _checkpoint = _combat.Tick(now, frame);
+                    _checkpoint = _combat.Tick(now, frame, _distanceReturn != null);
                     _monitor.Fast = _combat.FastSampling;
                     _monitor.ReadFacing = _combat.NeedsFacing;
                     _monitor.ReadCooldown = _combat.NeedsCooldown;
@@ -158,6 +176,12 @@ internal sealed class ServantSession : IDisposable
                     if (_checkpoint != Checkpoint.None)
                     {
                         _checkFrom = previous;
+                        if (_checkpoint == Checkpoint.Returned)
+                        {
+                            _returned = true;
+                            _monitor.Invalidate();
+                            _distanceReturn!.TrySetResult();
+                        }
                         return;
                     }
                 }
@@ -193,9 +217,9 @@ internal sealed class ServantSession : IDisposable
         long earliest = _checksDue.Earliest(Environment.TickCount64);
         while (!Stopped)
         {
-            if (AutoFightTask.IsReturningToFightPoint)
+            if (Returning)
             {
-                InterruptForReturn();
+                if (!_returned) InterruptForReturn();
                 earliest = _checksDue.Earliest(Environment.TickCount64);
             }
             else if (Environment.TickCount64 >= earliest)

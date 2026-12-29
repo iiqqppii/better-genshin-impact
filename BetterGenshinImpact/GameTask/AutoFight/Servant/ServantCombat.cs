@@ -23,7 +23,9 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     private double _beforeAttack;
     private long _since;
     private long _lastSkill = -900;
-    private bool _repeatSkill;
+    private const int SkillPressIntervalMs = 100;
+    private int _remainingSkillPresses;
+    private long _nextSkillPressAt;
     private double? _bondAtCheck;
     private long _lastBurst = -1500;
     private long? _hiddenSince;
@@ -64,7 +66,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         _sequence.Stop();
         _started = true;
         _confirmSkill = null;
-        _repeatSkill = false;
+        _remainingSkillPresses = 0;
         _collectionStartedAt = null;
         _waitForThreshold = false;
         _bondAtCheck = null;
@@ -116,7 +118,8 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         _wasReady = emergency == null || emergency.Skill == SkillCdState.Ready;
         _previousCd = emergency?.Seconds;
         send(Button.Skill, Stroke.Press);
-        _repeatSkill = true;
+        _remainingSkillPresses = 2;
+        _nextSkillPressAt = now + SkillPressIntervalMs;
         log?.Invoke(emergency != null ? "按下 E（第 1 次，红血保命）" :
             Current == Phase.OpeningSkill ? "按下 E（第 1 次，开场命中）" : "按下 E（第 1 次，E 就绪）");
     }
@@ -185,9 +188,15 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         Current = Phase.ConfirmBurst;
     }
 
-    public Checkpoint Tick(long now, ServantFrame? frame)
+    // 第一次 E 已经选好了后续阶段，三连按完成前仍属于施放 E。
+    private bool InMainNormal => Current == Phase.Normal && _remainingSkillPresses == 0;
+
+    public Checkpoint Tick(long now, ServantFrame? frame, bool distanceReturnRequested = false)
     {
+        if (distanceReturnRequested && InMainNormal) return Returned();
         var result = Advance(now, frame);
+        // 其他分支刚刚转入普攻，第一条普攻指令也不用发。
+        if (distanceReturnRequested && InMainNormal) return Returned();
         if (result is Checkpoint.OpeningHit or Checkpoint.TargetFound)
             _bondAtCheck = frame?.Bond;
         if (result != Checkpoint.None || Current is not (Phase.Main or Phase.Normal))
@@ -243,23 +252,25 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         ConfirmSkill(f);
         ObserveCollection(f);
         bool canBurst = f.Burst == BurstReadyState.Ready && now - _lastBurst >= 1500;
-        // 两次按键共用一次 E 事件。确认和收契计时从第一次开始，补按不重置已确认的结果。
-        if (_repeatSkill)
+        // 三次按键共用一次 E 事件。确认和收契从第一次计时，补按间隔从实际发键时刻算。
+        if (_remainingSkillPresses > 0)
         {
-            if (now - _lastSkill < 150) return Checkpoint.None;
-            _repeatSkill = false;
-            // 长时间暂停或切人后不补发过期按键。
-            if (now - _lastSkill < 900)
+            if (now - _lastSkill >= 900)
             {
-                send(Button.Skill, Stroke.Press);
-                log?.Invoke("按下 E（第 2 次）");
-                if (Current == Phase.Emergency || f.Red && canBurst)
-                {
-                    Current = Phase.Emergency;
-                    _since = now;
-                }
+                _remainingSkillPresses = 0; // 长时间暂停或切人后不补发过期按键。
                 return Checkpoint.None;
             }
+            if (now < _nextSkillPressAt) return Checkpoint.None;
+            send(Button.Skill, Stroke.Press);
+            _remainingSkillPresses--;
+            _nextSkillPressAt = now + SkillPressIntervalMs;
+            log?.Invoke(_remainingSkillPresses == 0 ? "按下 E（第 3 次）" : "按下 E（第 2 次）");
+            if (Current == Phase.Emergency || f.Red && canBurst)
+            {
+                Current = Phase.Emergency;
+                _since = now;
+            }
+            return Checkpoint.None;
         }
         if (Current == Phase.Emergency)
         {
@@ -324,7 +335,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
 
         if (Current == Phase.Collect && _sequence.AttackStartedAt == null)
         {
-            // 从 E 按键计时，期间仍可响应红血、回点和取消。重击前重新取基准。
+            // 从第一次 E 按键计时，期间仍可响应红血和取消。重击前重新取基准。
             if (now - _lastSkill < options.ChargeDelayMs) return Checkpoint.None;
             StartCharge(now, f);
             return Checkpoint.None;
@@ -342,7 +353,12 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
             }
             // 持续读不到契时只能普攻，不能推断空契、收契或进入 E 试探。
             // 其他分支保留进度，先交给 TXT 检查，恢复读数后再续接。
-            if (Current == Phase.Main) Begin(Phase.Normal, f, options.Normal);
+            if (Current == Phase.Main)
+            {
+                // 和正常读数的入口一样，先切换阶段，下一帧才执行普攻按键。
+                Begin(Phase.Normal, f, options.Normal);
+                return Checkpoint.None;
+            }
             if (!continuing && Current != Phase.Normal)
             {
                 Pause(now);

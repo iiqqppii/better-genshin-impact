@@ -76,12 +76,17 @@ public class ServantRestartTests
         Assert.Single(keys);
         combat.Tick(950, frame with { Time = 950 });
         Assert.Equal((Button.Skill, Stroke.Press), keys[1]);
-        combat.Tick(955, frame with { Time = 955 });
-        Assert.Equal((Button.Attack, Stroke.Down), keys[2]);
+        // 第二按延迟到 950ms，第三按仍要留足 100ms，不能追赶原定时间。
+        combat.Tick(1049, frame with { Time = 1049 });
+        Assert.Equal(2, keys.Count);
+        combat.Tick(1050, frame with { Time = 1050 });
+        Assert.Equal((Button.Skill, Stroke.Press), keys[2]);
+        combat.Tick(1055, frame with { Time = 1055 });
+        Assert.Equal((Button.Attack, Stroke.Down), keys[3]);
         Assert.False(combat.Pending);
         combat.Tick(1300, frame with { Time = 1300, SkillsAt = 1300, Skill = SkillCdState.Cooldown });
         Assert.True(combat.Pending);
-        Assert.Equal(2, keys.Count(key => key.Item1 == Button.Skill));
+        Assert.Equal(3, keys.Count(key => key.Item1 == Button.Skill));
     }
 
     [Fact]

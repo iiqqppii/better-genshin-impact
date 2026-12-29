@@ -30,14 +30,16 @@ public class ServantVoteTests
         gate.Request();
         Tick(55);
         Assert.Equal(new[] { Button.Skill }, presses);
-        Tick(205);
+        Tick(155);
         Assert.Equal(new[] { Button.Skill, Button.Skill }, presses);
-        for (int t = 210; t < 2210; t += 10) Assert.Equal(Checkpoint.None, Tick(t));
-        var quiet = Tick(2210);
+        Tick(255);
+        Assert.Equal(new[] { Button.Skill, Button.Skill, Button.Skill }, presses);
+        for (int t = 260; t < 2260; t += 10) Assert.Equal(Checkpoint.None, Tick(t));
+        var quiet = Tick(2260);
         Assert.Equal(Checkpoint.Quiet, quiet);
         Assert.False(gate.TrySkip(quiet, 0, options.SkipCheckMaxVotes));
         Assert.True(gate.Take());
-        Assert.Equal(3210, gate.Earliest(2210));
+        Assert.Equal(3260, gate.Earliest(2260));
     }
 
     [Theory]

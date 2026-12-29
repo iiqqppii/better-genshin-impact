@@ -3884,16 +3884,15 @@ public class AutoFightTask : ISoloTask
 
                 // 派蒙可见性校验：战斗激烈时派蒙图标可能被遮挡 → GetPosition 不可靠 → 跳过本轮。
                 // 不污染 triggerHitCount（连续计数仅在能可靠测量距离时才累加）。
-                using var screen = CaptureToRectArea();
-                if (!Bv.IsInMainUi(screen))
-                {
-                    TaskControl.Logger.LogDebug("[AutoFight][回点] 派蒙不可见（战斗界面遮挡），本轮跳过测距");
-                    continue;
-                }
-
                 OpenCvSharp.Point2f currentPos;
                 try
                 {
+                    using var screen = CaptureToRectArea();
+                    if (!Bv.IsInMainUi(screen))
+                    {
+                        TaskControl.Logger.LogDebug("[AutoFight][回点] 派蒙不可见（战斗界面遮挡），本轮跳过测距");
+                        continue;
+                    }
                     if (useTrustedPosition)
                     {
                         if (returnPosition == null || !ReferenceEquals(returnWaypoint, fightWaypoint))
@@ -3986,6 +3985,14 @@ public class AutoFightTask : ISoloTask
 
                 try
                 {
+                    if (distanceTriggered && servant != null)
+                    {
+                        // 测距已确认。等主循环普攻让出输入后直接移动，不再等下一轮测距。
+                        await servant.WaitForNormalAttackAsync(token);
+                        if (token.IsCancellationRequested || FightEndTotoly ||
+                            AutoFightSeekDecisions.ShouldStopReturnForTeleport(IsTeleportingToStatue)) return;
+                        if (!ReferenceEquals(fightWaypoint, FightWaypoint)) continue;
+                    }
                     fightWaypoint.MoveMode = MoveModeEnum.Walk.Code;
                     if (distanceTriggered)
                     {
@@ -4030,7 +4037,6 @@ public class AutoFightTask : ISoloTask
                     AutoFightTask.EnterReturnToFightPoint();
                     try
                     {
-                        servant?.InterruptForReturn();
                         // 每轮新建 PathExecutor，传入 linked CTS Token 以便 FightEndTotoly 时立即打断
                         var movePathExecutor = new PathExecutor(moveCts.Token) { ReturnPositionScope = returnPosition };
                         await movePathExecutor.MoveTo(fightWaypoint,
@@ -4057,6 +4063,10 @@ public class AutoFightTask : ISoloTask
                 catch (Exception ex)
                 {
                     TaskControl.Logger.LogError(ex, "[AutoFight][回点] MoveTo 异常，本轮跳过");
+                }
+                finally
+                {
+                    if (distanceTriggered) servant?.FinishDistanceReturn();
                 }
             }
         }
