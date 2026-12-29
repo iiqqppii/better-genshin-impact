@@ -1,0 +1,128 @@
+name: 同步茶包并发布 BetterGI.exe
+
+on:
+  push:
+    branches: [main-OldTeaBag-B192]
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: teabag-bettergi-exe
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'iiqqppii/better-genshin-impact' && github.ref == 'refs/heads/main-OldTeaBag-B192'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.latest.outputs.version }}
+      commit: ${{ steps.latest.outputs.commit }}
+      sync: ${{ steps.latest.outputs.sync }}
+    steps:
+      - name: 查询茶包最新正式版及对应源码
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          upstream=kaedelcb/better-genshin-impact
+          tag=$(gh api "repos/$upstream/releases/latest" --jq .tag_name)
+          version=${tag#v}
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::无法识别上游正式版标签"
+            exit 1
+          fi
+          commit=$(gh api "repos/$upstream/commits/$tag" --jq .sha)
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          ahead=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...$commit?per_page=1" --jq .ahead_by)
+          [[ "$ahead" =~ ^[0-9]+$ ]]
+          sync=false
+          if (( ahead > 0 )); then sync=true; fi
+          printf 'version=%s\ncommit=%s\nsync=%s\n' "$version" "$commit" "$sync" >> "$GITHUB_OUTPUT"
+          echo "茶包 $version · $commit · 上游待合入 $ahead 个提交" >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: release
+    if: github.event_name != 'schedule' || needs.release.outputs.sync == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      UPSTREAM_SHA: ${{ needs.release.outputs.commit }}
+    outputs:
+      tree: ${{ steps.merge.outputs.tree }}
+    steps:
+      - run: git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 试合并正式版，冲突时保留原分支
+        id: merge
+        if: needs.release.outputs.sync == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/kaedelcb/better-genshin-impact.git "$UPSTREAM_SHA"
+          git -c user.name=build -c user.email=build@localhost merge --no-ff --no-commit "$UPSTREAM_SHA"
+          if ! git diff --cached --quiet HEAD -- .github/workflows; then
+            echo "::error::上游修改了 Actions 工作流，请先人工审查并合并。"
+            exit 1
+          fi
+          echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '8.0.428'
+      - name: 按上游 FolderProfile 发布并核对版本
+        shell: pwsh
+        run: |
+          '{"sdk":{"version":"8.0.428","rollForward":"disable"}}' | Set-Content global.json
+          dotnet publish BetterGenshinImpact/BetterGenshinImpact.csproj -c Release -p:PublishProfile=FolderProfile -p:DeployToBgiTools=false "-p:Version=$env:VERSION" -warnaserror:NETSDK1236 -o "$env:RUNNER_TEMP/publish"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Get-Item "$env:RUNNER_TEMP/publish/BetterGI.exe" -ErrorAction Stop
+          if ($exe.VersionInfo.ProductVersion -cne $env:VERSION) {
+            throw "EXE 版本 $($exe.VersionInfo.ProductVersion) 与上游 $env:VERSION 不一致"
+          }
+          "BetterGI.exe · $env:VERSION · $($exe.Length) bytes" >> $env:GITHUB_STEP_SUMMARY
+      - name: 仅上传 BetterGI.exe
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/publish/BetterGI.exe
+          archive: false
+          if-no-files-found: error
+
+  sync:
+    needs: [release, publish]
+    if: needs.release.outputs.sync == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # 写权限仅用于独立的同步任务，不在这里运行合入的构建脚本。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: 仅推送已发布验证的合并结果
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          UPSTREAM_SHA: ${{ needs.release.outputs.commit }}
+          BUILT_TREE: ${{ needs.publish.outputs.tree }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/kaedelcb/better-genshin-impact.git "$UPSTREAM_SHA"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git merge --no-ff --no-commit "$UPSTREAM_SHA"
+          git diff --cached --quiet HEAD -- .github/workflows
+          if [[ "$(git write-tree)" != "$BUILT_TREE" ]]; then
+            echo "::error::合并内容与构建源码不一致，停止同步。"
+            exit 1
+          fi
+          git commit -m "同步茶包正式版 $VERSION"
+          git push origin "HEAD:$GITHUB_REF"
