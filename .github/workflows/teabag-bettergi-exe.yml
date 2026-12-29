@@ -19,9 +19,11 @@ jobs:
     if: github.repository == 'iiqqppii/better-genshin-impact' && github.ref == 'refs/heads/main-OldTeaBag-B192'
     runs-on: ubuntu-latest
     outputs:
+      tag: ${{ steps.latest.outputs.tag }}
       version: ${{ steps.latest.outputs.version }}
       commit: ${{ steps.latest.outputs.commit }}
       sync: ${{ steps.latest.outputs.sync }}
+      build: ${{ steps.latest.outputs.build }}
     steps:
       - name: 查询茶包最新正式版及对应源码
         id: latest
@@ -43,12 +45,20 @@ jobs:
           [[ "$ahead" =~ ^[0-9]+$ ]]
           sync=false
           if (( ahead > 0 )); then sync=true; fi
-          printf 'version=%s\ncommit=%s\nsync=%s\n' "$version" "$commit" "$sync" >> "$GITHUB_OUTPUT"
+          # 已同步源码但尚未成功上传附件时，下一轮定时检查自动补发。
+          build=true
+          if [[ "$GITHUB_EVENT_NAME" == schedule && "$sync" == false ]]; then
+            ready=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -r --arg tag "$tag" '
+              any(.[]; .tag_name == $tag and .draft == false and .prerelease == false
+                and any(.assets[]; .name == "BetterGI.exe" and .state == "uploaded"))')
+            if [[ "$ready" == true ]]; then build=false; fi
+          fi
+          printf 'tag=%s\nversion=%s\ncommit=%s\nsync=%s\nbuild=%s\n' "$tag" "$version" "$commit" "$sync" "$build" >> "$GITHUB_OUTPUT"
           echo "茶包 $version · $commit · 上游待合入 $ahead 个提交" >> "$GITHUB_STEP_SUMMARY"
 
   publish:
     needs: release
-    if: github.event_name != 'schedule' || needs.release.outputs.sync == 'true'
+    if: needs.release.outputs.build == 'true'
     runs-on: windows-latest
     timeout-minutes: 40
     env:
@@ -96,18 +106,26 @@ jobs:
           archive: false
           if-no-files-found: error
 
-  sync:
+  sync-and-release:
     needs: [release, publish]
-    if: needs.release.outputs.sync == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      # 写权限仅用于独立的同步任务，不在这里运行合入的构建脚本。
+      # 仅传递已校验的 EXE。此任务不运行构建脚本，也不执行下载的程序。
+      - name: 下载本次构建的单文件
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: BetterGI.exe
+          path: ${{ runner.temp }}/release
+          digest-mismatch: error
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.release.outputs.sync == 'true'
         with:
           fetch-depth: 0
       - name: 仅推送已发布验证的合并结果
+        if: needs.release.outputs.sync == 'true'
+        id: merge
         env:
           VERSION: ${{ needs.release.outputs.version }}
           UPSTREAM_SHA: ${{ needs.release.outputs.commit }}
@@ -126,3 +144,37 @@ jobs:
           fi
           git commit -m "同步茶包正式版 $VERSION"
           git push origin "HEAD:$GITHUB_REF"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: 发布或更新同版本的 BetterGI.exe
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release.outputs.tag }}
+          VERSION: ${{ needs.release.outputs.version }}
+          TARGET: ${{ steps.merge.outputs.sha || github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe="$RUNNER_TEMP/release/BetterGI.exe"
+          test -s "$exe"
+          if [[ "$(gh api "repos/$GH_REPO/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)" != "$TARGET" ]]; then
+            echo "::error::分支已更新，停止发布旧提交。"
+            exit 1
+          fi
+          title="BetterGI v$VERSION"
+          notes="茶包版（含仆人特化）· Windows x64
+
+          请下载 BetterGI.exe，替换[同版本茶包完整包](https://github.com/kaedelcb/better-genshin-impact/releases/tag/$TAG)中的同名文件。运行时仍需要原有资源和依赖。
+
+          [本次构建源码]($GITHUB_SERVER_URL/$GH_REPO/tree/$TARGET) · [构建记录]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID)"
+          if gh release view "$TAG" >/dev/null; then
+            gh release upload "$TAG" "$exe" --clobber
+            gh release edit "$TAG" --title "$title" --notes "$notes" --draft=false --latest
+          else
+            gh release create "$TAG" "$exe" --target "$TARGET" --title "$title" --notes "$notes" --latest
+          fi
+          digest="sha256:$(sha256sum "$exe" | cut -d' ' -f1)"
+          gh api "repos/$GH_REPO/releases/tags/$TAG" | jq -er --arg digest "$digest" '
+            select(.draft == false and .prerelease == false and (.assets | length) == 1)
+            | .assets[0] | select(.name == "BetterGI.exe" and .state == "uploaded" and .digest == $digest)
+            | "[下载 BetterGI.exe](\(.browser_download_url))"' >> "$GITHUB_STEP_SUMMARY"
