@@ -1550,6 +1550,7 @@ public partial class PathExecutor
                             // 策略执行器已有相同的输入所有权作用域，其余动作在节点边界统一接入。
                             using var nodeInputs = nodeCancellation != null && waypoint.Action != ActionEnum.CombatScript.Code
                                 ? InputHub.BeginOperation(nodeCancellation.Token) : null;
+                            Task? servantEndReport = null;
                             try
                             {
                                 nodeCancellation?.Token.ThrowIfCancellationRequested();
@@ -1671,7 +1672,14 @@ public partial class PathExecutor
                                             fightScope.Dispose();
                                             // 无论战斗正常结束还是超时（AutoFightTask 内部处理），都清除 Fighting 状态
                                             if (!ct.IsCancellationRequested)
-                                                await MultiplayerCoordinator.ReportFightingStatusAsync(false, ct);
+                                            {
+                                                var report = MultiplayerCoordinator.ReportFightingStatusAsync(false, ct);
+                                                // 只让本次仆人战后回点与状态上报并行，离开节点前仍等待上报完成。
+                                                if (fightScope.ReturnAfterServantFight && !cooperativeFightInterrupted)
+                                                    servantEndReport = report;
+                                                else
+                                                    await report;
+                                            }
                                         }
                                     }
                                     else
@@ -1742,7 +1750,10 @@ public partial class PathExecutor
                                                 : Navigation.GetDistance(waypoint, new Point2f((float)nextWaypoint.X, (float)nextWaypoint.Y));
                                             var skipForNextFight = PathExecutorDecisions.ShouldSkipKazuhaCollectWhenNextIsFight(
                                                 waypoint.Action, nextWaypoint?.Action, distanceToNext, 10.0, ActionEnum.Fight.Code);
-                                            if (MultiplayerCoordinator.KazuhaCollectSync?.IsConfigEnabled == true && !skipForNextFight)
+                                            // 仆人确认战斗结束后总是回战斗点，聚物本身仍遵守房主设置及连续战斗跳过规则。
+                                            var collectSync = !skipForNextFight && MultiplayerCoordinator.KazuhaCollectSync?.IsConfigEnabled == true
+                                                ? MultiplayerCoordinator.KazuhaCollectSync : null;
+                                            if (collectSync != null || servantEndReport != null)
                                             {
                                                 Logger.LogInformation("[联机] 战斗完成，走回战斗点集合");
                                                 waypoint.Type =  WaypointType.Target.Code;
@@ -1750,12 +1761,12 @@ public partial class PathExecutor
                                                 // kazuha-collect-synckey-rerun-isolation：把本轮重跑后缀同步给协调器，
                                                 // 保证万叶侧广播 syncKey 与下方成员侧等待 syncKey 携带相同 _rerun_r{N} 后缀。
                                                 // 覆盖 __coordTrusted==false 的路径（该路径跳过下方赋值但仍会进 WaitAtFightPointAsync）。
-                                                MultiplayerCoordinator.KazuhaCollectSync.RerunSyncIdSuffix = RerunSyncIdSuffix;
+                                                if (collectSync != null) collectSync.RerunSyncIdSuffix = RerunSyncIdSuffix;
 
                                                 // 万叶玩家在预切人前检查，其他成员在回点前检查。
-                                                if (!KazuhaCollectSyncDecisions.ShouldRunBackgroundPreparation(
-                                                        MultiplayerCoordinator.KazuhaCollectSync.IsEnabled,
-                                                        MultiplayerCoordinator.KazuhaCollectSync.IsCurrentPlayerKazuha,
+                                                if (collectSync == null || !KazuhaCollectSyncDecisions.ShouldRunBackgroundPreparation(
+                                                        collectSync.IsEnabled,
+                                                        collectSync.IsCurrentPlayerKazuha,
                                                         RunnerContext.Instance.HasCombatScenesCached))
                                                 {
                                                     await PostFightMavuikaDismount.CheckAsync(_combatScenes, ct);
@@ -1766,7 +1777,7 @@ public partial class PathExecutor
                                                 var __returnPosition = TrustedMiniMapPosition.ForReturn(waypoint,
                                                     __hoeingCfg.KazuhaReturnAbnormalCoordThreshold, isPostFightReturn: true);
                                                 var returnBudgetSeconds = MultiplayerCoordinator.EffectiveConfig?.KazuhaSyncTimeoutSeconds;
-                                                var prepTask = MultiplayerCoordinator.KazuhaCollectSync.BeginPreparationAsync(ct);
+                                                var prepTask = collectSync?.BeginPreparationAsync(ct);
                                                 var currentPos = await __returnPosition.ReadWithRetryAsync(() => CaptureToRectArea(),
                                                     int.MaxValue, __hoeingCfg.KazuhaReturnPreDistanceZeroRetryTimeoutMs, ct);
                                                 var returnClock = Stopwatch.StartNew();
@@ -1789,7 +1800,7 @@ public partial class PathExecutor
                                                 // 预定位为零仍保留原精接近兜底；每一步都须重新得到可信坐标才能移动。
                                                 bool __returnArrived = false;
                                                 {
-                                                    var ks = MultiplayerCoordinator.KazuhaCollectSync;
+                                                    var ks = collectSync;
                                                     // kazuha-collect-synckey-rerun-isolation：与协调器侧同源追加 RerunSyncIdSuffix，
                                                     // 重跑期间不与上一轮缓存的聚物点匹配（旧缓存 key 无后缀 → 自然失配）。
                                                     var collectPointSyncKey = waypoint == null
@@ -1867,11 +1878,16 @@ public partial class PathExecutor
                                                 // multiplayer-kazuha-collect-sync: 走"万叶分支 / 普通成员分支"的同步流程
                                                 // 放弃回点也保留必要同步流程，但不把结束移动视为实际到达。
                                                 ct.ThrowIfCancellationRequested();
-                                                if (!__returnArrived)
+                                                if (collectSync == null)
+                                                {
+                                                    Logger.LogInformation("仆人特化 战后回点完成，到达确认 {Arrived}，本点无需聚物", __returnArrived);
+                                                }
+                                                else if (!__returnArrived)
                                                     Logger.LogWarning("[联机] 战后回点未确认到达，仅继续聚物兜底流程，不代表回点成功");
                                                 else
                                                     Logger.LogInformation("[联机] 回点已确认到达，进入聚物同步流程");
-                                                await MultiplayerCoordinator.KazuhaCollectSync.WaitAtFightPointAsync(waypoint, prepTask, ct, __returnArrived);
+                                                if (collectSync != null)
+                                                    await collectSync.WaitAtFightPointAsync(waypoint, prepTask, ct, __returnArrived);
                                             }
                                         }
                                     }
@@ -1890,6 +1906,10 @@ public partial class PathExecutor
                                     CooperativeContext.CompleteFight(pointId);
                                 }
                                 Logger.LogInformation("【拾取达标】{Point} 已请求停止节点动作，完成按键收尾后继续路线", pickupPointLabel);
+                            }
+                            finally
+                            {
+                                if (servantEndReport != null) await servantEndReport;
                             }
                         }
 

@@ -75,15 +75,15 @@ internal sealed class ServantSession : IDisposable
     public bool IsAttack(CombatCommand command) => _attacks.Contains(command);
     public bool IsCheck(CombatCommand command) => _checks.Contains(command);
 
-    public void TrackVotes(MultiplayerCoordinator coordinator, string syncKey, Task registration)
+    public void TrackVotes(MultiplayerCoordinator coordinator, string syncKey, Task registration, ServantFightEnd? fightEnd)
     {
         var client = coordinator.Client;
         _votes = new ServantVotes(
-            () => registration.IsCompletedSuccessfully && coordinator.OwnsCurrentRoom &&
+            () => !_stop.IsCancellationRequested && registration.IsCompletedSuccessfully && coordinator.OwnsCurrentRoom &&
                   ReferenceEquals(coordinator, PathExecutor.CurrentMultiplayerCoordinator) &&
                   client.IsConnected && client.IsInRoom && !client.IsReconnecting &&
                   coordinator.EffectiveConfig.SharedFightEndQuorumEnabled,
-            () => client.QueryFightVotesAsync(syncKey, _stop.Token));
+            () => client.QueryFightVotesAsync(syncKey, _stop.Token), fightEnd);
     }
 
     public bool TeamFinished => _votes?.Finished == true;
@@ -148,7 +148,7 @@ internal sealed class ServantSession : IDisposable
                 }
                 if (now >= _fightDeadline) return;
                 _votes?.Poll(now);
-                if (TeamFinished) return;
+                if (TeamFinished || Stopped) return;
                 if (RunnerContext.Instance.IsSuspend || IsSuspendedByNetwork)
                 {
                     lock (_input) _combat.Pause(now);
