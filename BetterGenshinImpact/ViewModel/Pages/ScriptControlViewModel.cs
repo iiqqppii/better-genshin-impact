@@ -837,6 +837,10 @@ public partial class ScriptControlViewModel : ViewModel
                             $"文件名已改为「{str}」但内容保存失败：{saveError}。该组将按文件内容恢复显示为旧名，届时重新改名为「{str}」即可自动补全保存（半成品状态已适配）。",
                             ControlAppearance.Danger, null, TimeSpan.FromSeconds(6));
                     }
+                    else if (!string.Equals(oldName, str, StringComparison.OrdinalIgnoreCase))
+                    {
+                        CoopGuardianConfigStore.Remove(Global.UserRoot, oldName);
+                    }
                 }
                 catch (Exception moveEx)
                 {
@@ -894,6 +898,7 @@ public partial class ScriptControlViewModel : ViewModel
             
             ScriptGroups.Remove(item);
             File.Delete(Path.Combine(ScriptGroupPath, $"{item.Name}.json"));
+            CoopGuardianConfigStore.Remove(Global.UserRoot, item.Name);
             _snackbarService.Show(
                 "配置组删除成功",
                 $"配置组 {item.Name} 已经被删除",

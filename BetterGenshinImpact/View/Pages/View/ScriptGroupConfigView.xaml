@@ -626,6 +626,23 @@
                     </StackPanel>
                 </ui:CardExpander>
                     <Grid Margin="16">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Margin="0,0,12,0">
+                            <ui:TextBlock FontTypography="Body"
+                                          Text="{i18n:T 联机放e}"
+                                          TextWrapping="Wrap" />
+                            <ui:TextBlock Foreground="{ui:ThemeResource TextFillColorTertiaryBrush}"
+                                          Text="{i18n:T 步行、奔跑或持续冲刺时，生存位技能由当前角色直接释放，不切人、不检查冷却。无需填编号，间隔至少 1 秒。赶路角色设置独立生效。}"
+                                          TextWrapping="Wrap" />
+                        </StackPanel>
+                        <ui:ToggleSwitch Grid.Column="1"
+                                         VerticalAlignment="Center"
+                                         IsChecked="{Binding PathingConfig.GuardianCoopSkillEnabled, Mode=TwoWay}" />
+                    </Grid>
+                    <Grid Margin="16">
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
@@ -649,6 +666,7 @@
                                   Grid.Column="1"
                                   MinWidth="100"
                                   ItemsSource="{Binding PathingConfig.AvatarIndexList}"
+                                  IsEnabled="{Binding PathingConfig.GuardianCoopSkillEnabled, Converter={StaticResource InverseBooleanConverter}}"
                                   SelectedItem="{Binding PathingConfig.GuardianAvatarIndex}" />
                     </Grid>
                     <Grid Margin="16">

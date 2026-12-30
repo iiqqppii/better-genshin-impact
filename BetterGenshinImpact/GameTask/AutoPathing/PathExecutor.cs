@@ -4999,6 +4999,17 @@ public partial class PathExecutor
                 Logger.LogDebug("自动赶路：{Name} 恢复普通冲刺，移动 {Mode}，{PointType}，剩余距离 {Distance:F1}",
                     relay?.LastActive ?? avatar?.Name ?? "普通移动", waypoint.MoveMode, fightPoint ? "战斗节点" : "普通节点", distance);
             }
+            // 联机生存位直接用当前角色，三种地面移动共用同一计时，不走切人和技能识别。
+            if (CoopGuardianSkill.UseCurrentAvatar(PartyConfig, isPoint, waypoint.MoveMode) &&
+                CoopGuardianSkill.GetAction(PartyConfig, distance, yellowBlood,
+                    DateTime.UtcNow - _elementalSkillLastUseTime) is { } guardianAction)
+            {
+                ct.ThrowIfCancellationRequested();
+                var pressedAt = DateTime.UtcNow;
+                InputHub.Foreground.SimulateAction(GIActions.ElementalSkill, guardianAction);
+                _elementalSkillLastUseTime = pressedAt;
+            }
+
             if (waypoint.MoveMode == MoveModeEnum.Run.Code)
             {
                 bool desiredSprint = TeapotRelayDecisions.ShouldOrdinarySprint(ordinarySprintAllowed, distance, fightPoint);
@@ -5056,7 +5067,8 @@ public partial class PathExecutor
             else if (waypoint.MoveMode != MoveModeEnum.Climb.Code) //否则自动短疾跑
             {
                 // 使用 E 技能
-                if (!yellowBlood && distance > 10 && !string.IsNullOrEmpty(PartyConfig.GuardianAvatarIndex) &&
+                if (!PartyConfig.GuardianCoopSkillEnabled && !yellowBlood && distance > 10 &&
+                    !string.IsNullOrEmpty(PartyConfig.GuardianAvatarIndex) &&
                     double.TryParse(PartyConfig.GuardianElementalSkillSecondInterval, out var s))
                 {
                     if (s < 1)

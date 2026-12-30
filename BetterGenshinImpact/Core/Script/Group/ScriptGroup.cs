@@ -52,7 +52,7 @@ public partial class ScriptGroup : ObservableObject
 
     public string ToJson()
     {
-        return JsonSerializer.Serialize(this, ConfigService.JsonOptions);
+        return JsonSerializer.Serialize(this, CoopGuardianConfigStore.GroupOptions);
     }
 
     public void WriteToFileAtomically(string filePath)
@@ -61,7 +61,7 @@ public partial class ScriptGroup : ObservableObject
         var directory = Path.GetDirectoryName(fullPath)
                         ?? throw new ArgumentException("配置组文件路径无效", nameof(filePath));
         var local = string.Equals(directory, Global.Absolute(@"User\ScriptGroup"), StringComparison.OrdinalIgnoreCase);
-        var json = local ? JsonSerializer.Serialize(this, ConfigService.ServantFiles.MainOptions) : ToJson();
+        var json = JsonSerializer.Serialize(this, local ? CoopGuardianConfigStore.LocalOptions : ConfigService.JsonOptions);
         Directory.CreateDirectory(directory);
 
         var tempPath = Path.Combine(directory, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
@@ -69,8 +69,11 @@ public partial class ScriptGroup : ObservableObject
         {
             File.WriteAllText(tempPath, json, Utf8WithoutBom);
             if (local)
+            {
                 ConfigService.ServantFiles.Save(Global.UserRoot,
                     ConfigService.ServantFiles.Snapshot(Config.PathingConfig.AutoFightConfig), Name);
+                CoopGuardianConfigStore.Save(Global.UserRoot, Name, Config.PathingConfig.GuardianCoopSkillEnabled);
+            }
             File.Move(tempPath, fullPath, overwrite: true);
             Service.ExternalInterface.RoomExecutionSettings.NotifyChanged();
         }
@@ -84,7 +87,10 @@ public partial class ScriptGroup : ObservableObject
     {
         var group = JsonSerializer.Deserialize<ScriptGroup>(json, ConfigService.JsonOptions) ?? throw new Exception("解析配置组JSON配置失败");
         if (loadLocalSettings && !string.IsNullOrWhiteSpace(group.Name))
+        {
             ConfigService.ServantFiles.Load(Global.UserRoot, group.Config.PathingConfig.AutoFightConfig, group.Name);
+            CoopGuardianConfigStore.Load(Global.UserRoot, group.Name, group.Config.PathingConfig);
+        }
         ResetGroupInfo(group);
         NormalizeSoloTaskSettings(group);
         return group;

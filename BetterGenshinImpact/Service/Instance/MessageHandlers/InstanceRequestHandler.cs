@@ -12,6 +12,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.DependencyInjection;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using CoopGuardianConfigStore = BetterGenshinImpact.Core.Script.Group.CoopGuardianConfigStore;
 using BetterGenshinImpact.GameTask.AutoArtifactsGroupPurchasing;
 using BetterGenshinImpact.GameTask.AutoHoeing;
 using BetterGenshinImpact.GameTask.AutoOnline;
@@ -2476,7 +2477,8 @@ internal sealed class InstanceRequestHandler
             }
 
             var fileBytes = File.ReadAllBytes(groupPath);
-            var scriptGroupJson = Encoding.UTF8.GetString(fileBytes);
+            var scriptGroupJson = CoopGuardianConfigStore.ForRemoteEdit(
+                BetterGenshinImpact.Core.Config.Global.UserRoot, groupName, Encoding.UTF8.GetString(fileBytes));
             var fileMd5 = Convert.ToHexString(System.Security.Cryptography.MD5.HashData(fileBytes)).ToLowerInvariant();
             // [R2.2] 修订号与文件字节绑定（SHA256，同 TaskConfigurationContract），供整组写入强制校验
             var configRevision = BetterGenshinImpact.Service.Execution.TaskConfigurationContract.Revision(fileBytes);
@@ -2783,6 +2785,9 @@ internal sealed class InstanceRequestHandler
                           BetterGenshinImpact.Service.ConfigService.JsonOptions)
                       ?? throw new InvalidOperationException("scriptGroupConfigJson 反序列化失败");
             using var configDocument = System.Text.Json.JsonDocument.Parse(scriptGroupConfigJson);
+            if (!configDocument.RootElement.TryGetProperty("pathingConfig", out var pathingConfig) ||
+                !pathingConfig.TryGetProperty("guardianCoopSkillEnabled", out _))
+                cfg.PathingConfig.GuardianCoopSkillEnabled = group.Config.PathingConfig.GuardianCoopSkillEnabled;
             if (!configDocument.RootElement.TryGetProperty("autoPickConfig", out _))
             {
                 // 旧端编辑其他组级设置时不会传新字段，保留接收端已有模板拾取名单。
@@ -2854,6 +2859,8 @@ internal sealed class InstanceRequestHandler
                 try
                 {
                     File.WriteAllBytes(tempPath, submittedBytes);
+                    CoopGuardianConfigStore.Save(BetterGenshinImpact.Core.Config.Global.UserRoot, group.Name,
+                        group.Config.PathingConfig.GuardianCoopSkillEnabled);
                     File.Move(tempPath, groupPath, overwrite: true);
                 }
                 finally

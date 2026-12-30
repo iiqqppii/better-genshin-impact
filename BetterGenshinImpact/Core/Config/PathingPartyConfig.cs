@@ -69,6 +69,10 @@ public partial class PathingPartyConfig : ObservableObject, IJsonOnDeserialized
     [ObservableProperty]
     private string _guardianAvatarIndex = string.Empty;
 
+    // 联机时由当前角色按间隔直接放 E，生存位编号可留空。
+    [ObservableProperty]
+    private bool _guardianCoopSkillEnabled;
+
     // [盾角]使用元素战技的时间间隔(s)
     [ObservableProperty]
     private string _guardianElementalSkillSecondInterval = string.Empty;
