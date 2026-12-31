@@ -365,10 +365,11 @@ public class ServantTests
         var f = new Fight(true);
         f.OpenWithSkill();
         f.Tick();
-        f.Frame = f.Frame with { Skill = SkillCdState.Cooldown, Bond = 200, Increases = 2 };
+        f.Frame = f.Frame with { Skill = SkillCdState.Cooldown, Bond = 200, Increases = 2, WeaponGainAt = f.Time + 5 };
         f.Until(Phase.Main);
+        Assert.False(f.Combat.WeaponAvailable(f.Time));
         f.Frame = f.Frame with { Bond = 59, Decreases = 1 };
-        f.Tick();
+        f.Tick(15000);
         Assert.Equal(Phase.Normal, f.Combat.Current);
         Assert.Single(f.Sent.Where(k => k == (Button.Attack, Stroke.Down)));
         f.Frame = f.Frame with { Skill = SkillCdState.Ready };
@@ -399,9 +400,10 @@ public class ServantTests
         f.Frame = f.Frame with { Skill = SkillCdState.Cooldown };
         f.Until(Phase.RetryNormal);
         f.Tick();
-        f.Frame = weaponOnly
-            ? f.Frame with { Bond = 105, WeaponGainAt = f.Time + 100 }
-            : f.Frame with { Bond = 200, Increases = 2 };
+        var tracker = new ServantObservation();
+        tracker.Observe(f.Time, 80, false, SkillCdState.Cooldown, BurstReadyState.Unknown);
+        f.Frame = tracker.Observe(f.Time + 100, weaponOnly ? 105 : 200, false,
+            SkillCdState.Cooldown, BurstReadyState.Unknown);
         f.Tick(100);
         f.Frame = f.Frame with { Bond = 59, Decreases = 1 };
         f.Until(Phase.Main);
@@ -411,7 +413,7 @@ public class ServantTests
         f.Tick();
         Assert.Equal(weaponOnly ? Phase.Collect : Phase.Normal, f.Combat.Current);
         Assert.Equal(weaponOnly ? 2 : 1, f.Sent.Count(k => k == (Button.Attack, Stroke.Down)));
-        Assert.Equal(!weaponOnly, f.Combat.WeaponAvailable(f.Time));
+        Assert.False(f.Combat.WeaponAvailable(f.Time));
     }
 
     [Fact]
@@ -554,12 +556,14 @@ public class ServantTests
         f.Frame = Read(f.Time + 100, 199);
         f.Tick(100);
         Assert.True(f.Combat.Pending); // 按键前已结束的满契不计入本次重击
+        Assert.True(f.Combat.WeaponAvailable(f.Time));
         Read(f.Time + 100, 200);
         f.Frame = Read(f.Time + 120, 199);
         Assert.Equal(0, f.Frame.Increases);
         Assert.Equal(0, f.Frame.Decreases);
         f.Tick(120);
         Assert.False(f.Combat.Pending);
+        Assert.False(f.Combat.WeaponAvailable(f.Time));
         f.Until(Phase.Main);
         Assert.Single(f.Sent.Where(k => k == (Button.Attack, Stroke.Down)));
         tracker.Reset();
@@ -632,7 +636,9 @@ public class ServantTests
     [InlineData(5, 150, nameof(Phase.Probe))]
     [InlineData(5, 130, nameof(Phase.Probe))]
     [InlineData(5, 31, nameof(Phase.Probe))]
-    public void OnlyWeaponSizedCollectionGainsSkipTheNextProbe(int start, int gain, string expected)
+    [InlineData(50, 149, nameof(Phase.Probe))]
+    [InlineData(50, 150, nameof(Phase.High))]
+    public void WeaponSizedGainOrRiseToFullSkipsTheNextProbe(int start, int gain, string expected)
     {
         var f = new Fight();
         f.Frame = f.Frame with { Bond = start };

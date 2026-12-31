@@ -142,6 +142,68 @@ public class ServantTrackingTests
         Assert.False(run.Combat.WeaponAvailable(run.Now));
     }
 
+    [Theory]
+    [InlineData(190)]
+    [InlineData(199)]
+    public void ProbeReachingFullStartsCooldownOnFirstFullFrame(double before)
+    {
+        var run = new Run("w(2)") { Skill = SkillCdState.Ready };
+        Assert.Equal(Checkpoint.OpeningComplete, run.Advance(110, before));
+        run.Advance(500, before);
+        Assert.Contains((Button.Attack, Stroke.Down), run.Keys);
+        long gainedAt = run.Now + 10;
+        run.Advance(300, 200);
+        Assert.Equal(gainedAt, run.Read(200).WeaponGainAt);
+        Assert.False(run.Combat.WeaponAvailable(gainedAt + 14999));
+        Assert.True(run.Combat.WeaponAvailable(gainedAt + 15000));
+        Assert.DoesNotContain((Button.S, Stroke.Down), run.Keys);
+        Assert.Equal(3, run.Keys.Count(k => k == (Button.Skill, Stroke.Press)));
+    }
+
+    [Fact]
+    public void FullWithoutARiseDoesNotTriggerWeapon()
+    {
+        var run = new Run("w(2)") { Skill = SkillCdState.Ready };
+        Assert.Equal(Checkpoint.OpeningComplete, run.Advance(110, 200));
+        run.Advance(1600, 200);
+        Assert.Equal(Phase.High, run.Combat.Current);
+        Assert.True(run.Combat.WeaponAvailable(run.Now));
+        Assert.Null(run.Read(200).WeaponGainAt);
+    }
+
+    [Fact]
+    public void SplitRiseToFullKeepsFirstFullTimeThroughDebounce()
+    {
+        var tracker = new ServantObservation();
+        ServantFrame Read(long time, double value) =>
+            tracker.Observe(time, value, false, SkillCdState.Ready, BurstReadyState.Unknown);
+        Read(0, 175);
+        Read(10, 190);
+        Read(20, 190);
+        Assert.Equal(30L, Read(30, 200).WeaponGainAt);
+        var repeated = Read(40, 200);
+        Assert.Equal(30L, repeated.WeaponGainAt);
+        Assert.Equal(40L, repeated.FullBondAt);
+    }
+
+    [Fact]
+    public void FullAfterGapRequiresRecentUnfilledBondFromSameAvatar()
+    {
+        var tracker = new ServantObservation();
+        ServantFrame Read(long time, double? value) =>
+            tracker.Observe(time, value, false, SkillCdState.Ready, BurstReadyState.Unknown);
+        Read(0, 195);
+        Read(300, null);
+        Assert.Equal(1000L, Read(1000, 200).WeaponGainAt);
+        Assert.Equal(1000L, Read(1400, 200).WeaponGainAt);
+        Read(1500, 195);
+        tracker.Reset();
+        Assert.Null(Read(1600, 200).WeaponGainAt);
+        Read(1700, 195);
+        Read(1800, 195);
+        Assert.Null(Read(2801, 200).WeaponGainAt);
+    }
+
     [Fact]
     public void ShortGapDoesNotTurnARebaseIntoANormalHitOrCarryItAcrossSwitches()
     {

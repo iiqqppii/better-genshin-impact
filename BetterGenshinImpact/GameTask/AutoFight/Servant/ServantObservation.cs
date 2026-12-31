@@ -80,10 +80,15 @@ internal sealed class ServantObservation
         _redSince = red ? _redSince ?? now : null;
         if (bond is { } value)
         {
-            // 即使从 199% 到满契也要保留证据，不改变普攻增减计数和静止计时的防抖阈值。
-            if (value >= 200) _fullBondAt = now;
+            // 专武只记未满到满的第一帧，哪怕只涨了 1%。E 收契仍需每一帧的满契时间。
+            if (value >= 200)
+            {
+                if (_lastValid is { } last && _fullBondAt != last && now - last <= WeaponWindowMs)
+                    _weaponGainAt = now;
+                _fullBondAt = now;
+            }
             // 特效遮住契条时，只为 25% 专武增契保留短时基准。普通增减和静止计时仍重新开始。
-            if (now - _lastValid <= WeaponWindowMs && value - _beforeGap is >= 20 and <= 30)
+            else if (now - _lastValid <= WeaponWindowMs && value - _beforeGap is >= 20 and <= 30)
                 _weaponGainAt = now;
             _beforeGap = null;
             _lastValid = now;
