@@ -106,7 +106,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         f.IsLowBond && f.Skill == SkillCdState.Cooldown &&
         f.Seconds > options.CooldownForBurst && f.Burst == BurstReadyState.Ready;
 
-    private void PressSkill(long now, ServantFrame? emergency = null)
+    private void TrackSkill(long now, ServantFrame? emergency)
     {
         _probeWindow = null;
         _lastSkill = now;
@@ -117,6 +117,11 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         // 常规 E 已在进入流程前确认就绪。只有红血抢救可能在冷却中尝试 E。
         _wasReady = emergency == null || emergency.Skill == SkillCdState.Ready;
         _previousCd = emergency?.Seconds;
+    }
+
+    private void PressSkill(long now, ServantFrame? emergency = null)
+    {
+        TrackSkill(now, emergency);
         send(Button.Skill, Stroke.Press);
         _remainingSkillPresses = 2;
         _nextSkillPressAt = now + SkillPressIntervalMs;
@@ -147,15 +152,44 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
 
     private void StartCharge(long now, ServantFrame f)
     {
+        _sequence.Complete(now);
+        TrackCharge(f);
+    }
+
+    private void TrackCharge(ServantFrame f)
+    {
         // 每次实际按下重击时单独取基准，不计入 E 后等待或两击之间的契量变化。
         _actionStart = f;
-        _sequence.Complete(now);
         _collectionStartedAt = _sequence.AttackStartedAt;
         log?.Invoke(Current == Phase.RetryCollect ? "开始重击（补收契）" : "开始重击（收契）");
         _bondBeforeCharge = f.Bond;
         // 低契未收成时仍保留 E，避免在同一次低契期间无限重复整套重击。
         _waitForThreshold = f.Bond < options.CollectBelow;
         ObserveCollection(f);
+    }
+
+    private Checkpoint RunSkillCharge(long now, ServantFrame f)
+    {
+        // 脚本首步就是 E。整段只登记一个 E 事件，后续按键全由脚本调度。
+        int previous = _sequence.SkillPresses;
+        bool complete = _sequence.Complete(now);
+        if (previous == 0) TrackSkill(now, null);
+        for (int i = previous + 1; i <= _sequence.SkillPresses; i++)
+            log?.Invoke($"按下 E（第 {i} 次，E 接重击脚本）");
+        if (_collectionStartedAt == null && _sequence.AttackStartedAt != null)
+            TrackCharge(f);
+        if (!complete) return Checkpoint.None;
+        if (f.Bond == null) return Handoff(Checkpoint.BondUnavailable, Phase.Main);
+        FinishCharge(f);
+        return Checkpoint.None;
+    }
+
+    private void FinishCharge(ServantFrame f)
+    {
+        if (Current == Phase.Collect && !CollectionGained(f))
+            Begin(Phase.RetryNormal, f, options.Normal);
+        else
+            Current = Phase.Main;
     }
 
     private void ObserveCollection(ServantFrame f)
@@ -307,13 +341,23 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
             // check 的界面切换可能让第一帧契量暂时未知，沿用交接时的有效读数。
             var bond = f.Bond ?? _bondAtCheck;
             _bondAtCheck = null;
+            bool collect = (Current == Phase.OpeningSkill && options.CollectOpening) || bond < options.CollectBelow;
+            if (collect && options.SkillCharge?.Invoke() is { } combo)
+            {
+                Begin(Phase.Collect, f, combo);
+                return RunSkillCharge(now, f);
+            }
             PressSkill(now);
-            if ((Current == Phase.OpeningSkill && options.CollectOpening) || bond < options.CollectBelow)
+            if (collect)
                 Begin(Phase.Collect, f, ServantScript.Collect);
             else
                 Begin(Phase.Normal, f, options.Normal);
             return Checkpoint.None;
         }
+
+        // 契量暂时不可读时也按脚本完成连招，仍响应红血、回点和暂停。
+        if (Current == Phase.Collect && _sequence.SkillPresses > 0)
+            return RunSkillCharge(now, f);
 
         // 低契读数晚于 E 到达时，也不等普攻单元结束或 E 冷却确认。
         if (Current == Phase.Normal && !_waitForThreshold &&
@@ -430,12 +474,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
                     break;
                 }
                 if (!_sequence.Complete(now)) break;
-                if (Current == Phase.Collect && !CollectionGained(f))
-                {
-                    Begin(Phase.RetryNormal, f, options.Normal);
-                    break;
-                }
-                Current = Phase.Main;
+                FinishCharge(f);
                 break;
             case Phase.RetryNormal:
                 if (!_sequence.Complete(now)) break;

@@ -60,7 +60,7 @@
                 <ui:NumberBox Style="{StaticResource ValueBox}" Minimum="0" Maximum="10" SmallChange="0.05"
                               Value="{Binding ServantChargeDelay, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                 <ui:TextBlock VerticalAlignment="Center" TextWrapping="Wrap"
-                              Text="{i18n:T '首次按 E 后多久重击（秒，间隔 0.15 秒连按两次 E 后才重击）'}" />
+                              Text="{i18n:T '默认连招从首次按 E 到重击的间隔（秒，按三次 E，每次间隔 0.1 秒）'}" />
             </DockPanel>
             <DockPanel Margin="0,8,0,0">
                 <ui:NumberBox Style="{StaticResource ValueBox}" Minimum="0" Maximum="30" SmallChange="1"
@@ -93,8 +93,19 @@
             </DockPanel>
             <Expander Margin="0,10,0,0" Header="{i18n:T 仆人动作脚本}" HorizontalContentAlignment="Stretch">
                 <StackPanel Margin="0,6,0,0">
+                    <DockPanel>
+                        <ui:Button DockPanel.Dock="Right" Content="{i18n:T 恢复默认}" Click="ResetSkillCharge" />
+                        <ui:Button DockPanel.Dock="Right" Margin="0,0,6,0" Content="{i18n:T 应用}" Click="ApplySkillCharge" />
+                        <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T E 接重击收契}" />
+                    </DockPanel>
                     <ui:TextBlock TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
-                                  Text="{i18n:T 支持 mousedown、mouseup、wait(秒)、attack(秒)、keydown(w)、keyup(w) 和 w(秒)。方向键可用 WASD，动作以逗号、空格或换行分隔。修改从下一场战斗生效。脚本为空或语法错误时，单独回退为默认动作并记录日志。}" />
+                                  Text="{i18n:T '仅在放 E 后需要立即收契时执行。以 keypress(E) 开始，可多次按 E，再用 mousedown、wait(秒)、mouseup 重击一次。点击应用后，下次连招按脚本执行，不再叠加默认延迟。'}" />
+                    <TextBox x:Name="SkillChargeEditor" Style="{StaticResource ScriptBox}" TextChanged="SkillChargeEdited"
+                             Text="{Binding SkillChargeEditorText, Mode=OneWay}" />
+                    <ui:TextBlock x:Name="SkillChargeStatus" TextWrapping="Wrap" Margin="0,4,0,10"
+                                  Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                    <ui:TextBlock TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                  Text="{i18n:T 以下脚本支持 mousedown、mouseup、wait(秒)、attack(秒)、keydown(w)、keyup(w) 和 w(秒)。方向键可用 WASD，动作以逗号、空格或换行分隔。修改从下一场战斗生效。脚本为空或语法错误时，单独回退为默认动作并记录日志。}" />
                     <DockPanel Margin="0,10,0,0">
                         <ui:Button DockPanel.Dock="Right" Content="{i18n:T 恢复默认}" Click="ResetOpening" />
                         <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 开场普攻（每场一次）}" />

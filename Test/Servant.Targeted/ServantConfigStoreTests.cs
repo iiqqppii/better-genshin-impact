@@ -72,6 +72,23 @@ public sealed class ServantConfigStoreTests : IDisposable
     }
 
     [Fact]
+    public void SkillChargeScriptsStayInSeparateServantFilesAndReloadAsActions()
+    {
+        var config = new AutoFightConfig { ServantSkillCharge = "keypress(E),mousedown,wait(0.4),mouseup" };
+        _store.Save(_root, _store.Snapshot(config));
+        config.ServantSkillCharge = "keypress(E),wait(0.2),mousedown,wait(0.5),mouseup";
+        _store.Save(_root, _store.Snapshot(config), "组 A");
+        Assert.DoesNotContain("skillCharge", JsonSerializer.Serialize(config, _store.MainOptions), StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("editorText", _store.Snapshot(config), StringComparison.OrdinalIgnoreCase);
+        var loaded = new AutoFightConfig();
+        _store.Load(_root, loaded);
+        Assert.Equal(400, loaded.CreateServantOptions(Assert.Fail).SkillCharge!()!.Sum(s => s.Duration));
+        _store.Load(_root, loaded, "组 A");
+        Assert.Equal(config.ServantSkillCharge, loaded.SkillChargeEditorText);
+        Assert.Equal(700, loaded.CreateServantOptions(Assert.Fail).SkillCharge!()!.Sum(s => s.Duration));
+    }
+
+    [Fact]
     public void OriginalOnlyConfigNeedsNoNewFileAndInvalidGroupCannotEscape()
     {
         var original = new AutoFightConfig { ArlecchinoAutoEnabled = true };
