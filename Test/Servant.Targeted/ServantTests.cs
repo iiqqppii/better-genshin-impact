@@ -51,7 +51,6 @@ public class ServantTests
         public readonly List<string> Logs = [];
         public readonly ServantCombat Combat;
         public long Time;
-        public bool ReturnRequested;
         public ServantFrame Frame = new(0, 80, 0, 0, false, SkillCdState.Ready, BurstReadyState.Unknown);
 
         public Fight(bool openingCharge = false, int chargeDelayMs = 0)
@@ -64,7 +63,7 @@ public class ServantTests
         public Checkpoint Tick(int elapsed = 5)
         {
             Time += elapsed;
-            return Combat.Tick(Time, Frame with { Time = Time }, ReturnRequested);
+            return Combat.Tick(Time, Frame with { Time = Time });
         }
 
         public Checkpoint Until(Phase target)
@@ -464,15 +463,14 @@ public class ServantTests
     }
 
     [Fact]
-    public void StaleSkillAfterHudLossDoesNotSendDelayedRepeatsOrStartNormalBeforeReturn()
+    public void StaleSkillAfterHudLossDoesNotSendDelayedRepeats()
     {
         var f = new Fight();
         f.OpenWithSkill(waitForRepeats: false);
-        f.ReturnRequested = true;
         f.Frame = f.Frame with { HudHidden = true };
         Assert.Equal(Checkpoint.None, f.Tick(200));
         f.Frame = f.Frame with { HudHidden = false };
-        Assert.Equal(Checkpoint.Returned, f.Tick(700));
+        Assert.Equal(Checkpoint.None, f.Tick(700));
         Assert.Single(f.Sent.Where(s => s.Item1 == Button.Skill));
         Assert.DoesNotContain((Button.A, Stroke.Down), f.Sent);
     }
@@ -983,7 +981,7 @@ public class ServantTests
     }
 
     [Fact]
-    public void DistanceReturnDuringNormalReleasesHeldKeyOnTheNextTick()
+    public void ReturnReleasesHeldNormalMovementImmediately()
     {
         var f = new Fight();
         f.Frame = f.Frame with { Skill = SkillCdState.Cooldown };
@@ -991,10 +989,8 @@ public class ServantTests
         f.Until(Phase.Normal);
         f.Tick();
         Assert.Equal((Button.A, Stroke.Down), f.Sent.Last());
-        f.ReturnRequested = true;
-        Assert.Equal(Checkpoint.Returned, f.Tick(1));
+        Assert.Equal(Checkpoint.Returned, f.Combat.Returned());
         Assert.Equal((Button.A, Stroke.Up), f.Sent.Last());
-        f.ReturnRequested = false;
         Assert.Equal(Checkpoint.None, f.Tick());
         Assert.Equal(Phase.Normal, f.Combat.Current);
     }
@@ -1002,9 +998,9 @@ public class ServantTests
     [Theory]
     [InlineData(80)]
     [InlineData(20)]
-    public void DistanceReturnWaitsThroughOpeningProbeHighOrSearchAndMissCheck(double bond)
+    public void ProbeMissChecksAfterHighBondOrSearchThenResumesNormalOnCooldown(double bond)
     {
-        var f = new Fight { ReturnRequested = true };
+        var f = new Fight();
         f.Frame = f.Frame with { Facing = new(0, 0) };
         f.ToProbe(bond);
         Assert.Equal(Checkpoint.Miss, f.Until(Phase.Main));
@@ -1013,42 +1009,42 @@ public class ServantTests
         Assert.Equal(bond == 20 ? 3 : 0, f.Sent.Count(s => s.Item1 == Button.Drop));
         f.Frame = f.Frame with { Skill = SkillCdState.Cooldown };
         f.Sent.Clear();
-        Assert.Equal(Checkpoint.Returned, f.Tick());
+        Assert.Equal(Checkpoint.None, f.Tick());
+        Assert.Equal(Phase.Normal, f.Combat.Current);
         Assert.Empty(f.Sent);
     }
 
     [Fact]
-    public void DistanceReturnWaitsForThirdSkillPressEvenWhenNormalIsAlreadySelected()
+    public void ThirdSkillPressCompletesBeforeNormalMovement()
     {
-        var f = new Fight { ReturnRequested = true };
+        var f = new Fight();
         f.OpenWithSkill(waitForRepeats: false);
         Assert.Equal(Phase.Normal, f.Combat.Current);
         Assert.Equal(Checkpoint.None, f.Tick(100));
         Assert.Equal(Checkpoint.None, f.Tick(99));
-        Assert.Equal(Checkpoint.Returned, f.Tick(1));
+        Assert.Equal(Checkpoint.None, f.Tick(1));
         Assert.Equal(3, f.Sent.Count(s => s == (Button.Skill, Stroke.Press)));
         Assert.DoesNotContain((Button.A, Stroke.Down), f.Sent);
     }
 
     [Fact]
-    public void DistanceReturnWaitsThroughChargeRetryNormalAndRetryCharge()
+    public void ReturnReleasesChargeWithoutWaitingForRetry()
     {
-        var f = new Fight(true, 600) { ReturnRequested = true };
+        var f = new Fight(true, 600);
         f.OpenWithSkill();
         f.Frame = f.Frame with { Skill = SkillCdState.Cooldown };
-        Assert.Equal(Checkpoint.None, f.Until(Phase.Main));
-        Assert.Equal(2, f.Sent.Count(s => s == (Button.Attack, Stroke.Up)));
-        Assert.Single(f.Sent.Where(s => s == (Button.A, Stroke.Up)));
-        Assert.Equal(Checkpoint.Returned, f.Tick());
-        Assert.Single(f.Sent.Where(s => s == (Button.A, Stroke.Down)));
+        Assert.Equal(Checkpoint.None, f.Tick(400));
+        Assert.Equal((Button.Attack, Stroke.Down), f.Sent.Last());
+        Assert.Equal(Checkpoint.Returned, f.Combat.Returned());
+        Assert.Equal((Button.Attack, Stroke.Up), f.Sent.Last());
+        Assert.Equal(Phase.Main, f.Combat.Current);
     }
 
     [Fact]
-    public void EmergencyDuringRepeatsFinishesSkillThenBurstsBeforeDistanceReturn()
+    public void EmergencyDuringRepeatsFinishesSkillThenBursts()
     {
         var f = new Fight();
         f.OpenWithSkill(waitForRepeats: false);
-        f.ReturnRequested = true;
         f.Frame = f.Frame with { Red = true, Burst = BurstReadyState.Ready };
         Assert.Equal(Checkpoint.None, f.Tick(100));
         Assert.Equal(Checkpoint.None, f.Tick(100));
@@ -1061,9 +1057,9 @@ public class ServantTests
     }
 
     [Fact]
-    public void DistanceReturnWaitsForEmergencyBurstAndRecovery()
+    public void ReturnInterruptsEmergencyBurstRecovery()
     {
-        var f = new Fight { ReturnRequested = true };
+        var f = new Fight();
         f.Frame = f.Frame with { Red = true, Burst = BurstReadyState.Ready };
         f.Tick();
         f.RepeatSkill();
@@ -1072,20 +1068,22 @@ public class ServantTests
         f.Frame = f.Frame with { Red = false, Burst = BurstReadyState.Cooldown, Skill = SkillCdState.Cooldown };
         Assert.Equal(Checkpoint.None, f.Tick(100));
         Assert.Equal(Phase.Recover, f.Combat.Current);
-        Assert.Equal(Checkpoint.None, f.Tick(1899));
-        Assert.Equal(Checkpoint.Returned, f.Tick(1));
+        Assert.Equal(Checkpoint.Returned, f.Combat.Returned());
+        Assert.Equal(Phase.Main, f.Combat.Current);
         Assert.DoesNotContain((Button.A, Stroke.Down), f.Sent);
     }
 
     [Fact]
-    public void DistanceReturnPrecedesEvenTheFirstFallbackNormalWhenBondIsUnknown()
+    public void ReturnReleasesFallbackMovementWhenBondIsUnknown()
     {
-        var f = new Fight { ReturnRequested = true };
+        var f = new Fight();
         f.Frame = f.Frame with { Bond = null };
         Assert.Equal(Checkpoint.OpeningComplete, f.Until(Phase.Main));
         Assert.Equal(Checkpoint.None, f.Tick());
-        Assert.Equal(Checkpoint.Returned, f.Tick(1500));
-        Assert.DoesNotContain((Button.A, Stroke.Down), f.Sent);
+        Assert.Equal(Checkpoint.None, f.Tick(1500));
+        Assert.Equal((Button.A, Stroke.Down), f.Sent.Last());
+        Assert.Equal(Checkpoint.Returned, f.Combat.Returned());
+        Assert.Equal((Button.A, Stroke.Up), f.Sent.Last());
     }
 
     [Fact]

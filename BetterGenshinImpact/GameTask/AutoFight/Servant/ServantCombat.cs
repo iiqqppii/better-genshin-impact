@@ -188,15 +188,9 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         Current = Phase.ConfirmBurst;
     }
 
-    // 第一次 E 已经选好了后续阶段，三连按完成前仍属于施放 E。
-    private bool InMainNormal => Current == Phase.Normal && _remainingSkillPresses == 0;
-
-    public Checkpoint Tick(long now, ServantFrame? frame, bool distanceReturnRequested = false)
+    public Checkpoint Tick(long now, ServantFrame? frame)
     {
-        if (distanceReturnRequested && InMainNormal) return Returned();
         var result = Advance(now, frame);
-        // 其他分支刚刚转入普攻，第一条普攻指令也不用发。
-        if (distanceReturnRequested && InMainNormal) return Returned();
         if (result is Checkpoint.OpeningHit or Checkpoint.TargetFound)
             _bondAtCheck = frame?.Bond;
         if (result != Checkpoint.None || Current is not (Phase.Main or Phase.Normal))
@@ -353,12 +347,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
             }
             // 持续读不到契时只能普攻，不能推断空契、收契或进入 E 试探。
             // 其他分支保留进度，先交给 TXT 检查，恢复读数后再续接。
-            if (Current == Phase.Main)
-            {
-                // 和正常读数的入口一样，先切换阶段，下一帧才执行普攻按键。
-                Begin(Phase.Normal, f, options.Normal);
-                return Checkpoint.None;
-            }
+            if (Current == Phase.Main) Begin(Phase.Normal, f, options.Normal);
             if (!continuing && Current != Phase.Normal)
             {
                 Pause(now);

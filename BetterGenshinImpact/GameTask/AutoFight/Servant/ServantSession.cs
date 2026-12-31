@@ -31,9 +31,6 @@ internal sealed class ServantSession : IDisposable
     private long? _waitingSince;
     private long _nextWarning;
     private volatile bool _returned;
-    private volatile TaskCompletionSource? _distanceReturn;
-    // 普攻让出按键后，后台 MoveTo 可能还没开始。这段时间同样不能执行或跳过 check。
-    private bool Returning => AutoFightTask.IsReturningToFightPoint || _distanceReturn?.Task.IsCompletedSuccessfully == true;
     private Checkpoint _checkpoint;
     private Phase _checkFrom;
     private bool Stopped => _stop.IsCancellationRequested || AutoFightTask.FightEndTotoly;
@@ -75,43 +72,28 @@ internal sealed class ServantSession : IDisposable
     public bool IsAttack(CombatCommand command) => _attacks.Contains(command);
     public bool IsCheck(CombatCommand command) => _checks.Contains(command);
 
-    public void TrackVotes(MultiplayerCoordinator coordinator, string syncKey, Task registration, ServantFightEnd? fightEnd)
+    public void TrackVotes(MultiplayerCoordinator coordinator, string syncKey, Task registration)
     {
         var client = coordinator.Client;
         _votes = new ServantVotes(
-            () => !_stop.IsCancellationRequested && registration.IsCompletedSuccessfully && coordinator.OwnsCurrentRoom &&
+            () => registration.IsCompletedSuccessfully && coordinator.OwnsCurrentRoom &&
                   ReferenceEquals(coordinator, PathExecutor.CurrentMultiplayerCoordinator) &&
                   client.IsConnected && client.IsInRoom && !client.IsReconnecting &&
                   coordinator.EffectiveConfig.SharedFightEndQuorumEnabled,
-            () => client.QueryFightVotesAsync(syncKey, _stop.Token), fightEnd);
+            () => client.QueryFightVotesAsync(syncKey, _stop.Token));
     }
 
     public bool TeamFinished => _votes?.Finished == true;
 
     public bool TrySkipCheck()
     {
-        if (_votes == null || Stopped || Returning) return false;
+        if (_votes == null || Stopped || AutoFightTask.IsReturningToFightPoint) return false;
         var votes = _votes.CountAt(Environment.TickCount64);
         if (!_checksDue.TrySkip(_checkpoint, votes, _skipCheckMaxVotes)) return false;
         _returned = false;
         Logger.LogInformation("仆人特化 跳过 check（{Reason}，结束票数 {Votes} ≤ {Limit}）",
             ServantCheckGate.Describe(_checkpoint, _checkFrom), votes, _skipCheckMaxVotes);
         return true;
-    }
-
-    // 每场只有一个测距循环。请求跨 TXT check 保留，直到普攻交接或回点任务取消。
-    public Task WaitForNormalAttackAsync(CancellationToken token)
-    {
-        lock (_input)
-        {
-            _distanceReturn = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            return _distanceReturn.Task.WaitAsync(token);
-        }
-    }
-
-    public void FinishDistanceReturn()
-    {
-        lock (_input) _distanceReturn = null;
     }
 
     private void InterruptForReturn()
@@ -148,7 +130,7 @@ internal sealed class ServantSession : IDisposable
                 }
                 if (now >= _fightDeadline) return;
                 _votes?.Poll(now);
-                if (TeamFinished || Stopped) return;
+                if (TeamFinished) return;
                 if (RunnerContext.Instance.IsSuspend || IsSuspendedByNetwork)
                 {
                     lock (_input) _combat.Pause(now);
@@ -163,7 +145,7 @@ internal sealed class ServantSession : IDisposable
                     if (frame?.Time <= start) frame = null;
                     ReportWaiting(now, frame);
                     var previous = _combat.Current;
-                    _checkpoint = _combat.Tick(now, frame, _distanceReturn != null);
+                    _checkpoint = _combat.Tick(now, frame);
                     _monitor.Fast = _combat.FastSampling;
                     _monitor.ReadFacing = _combat.NeedsFacing;
                     _monitor.ReadCooldown = _combat.NeedsCooldown;
@@ -176,12 +158,6 @@ internal sealed class ServantSession : IDisposable
                     if (_checkpoint != Checkpoint.None)
                     {
                         _checkFrom = previous;
-                        if (_checkpoint == Checkpoint.Returned)
-                        {
-                            _returned = true;
-                            _monitor.Invalidate();
-                            _distanceReturn!.TrySetResult();
-                        }
                         return;
                     }
                 }
@@ -217,7 +193,7 @@ internal sealed class ServantSession : IDisposable
         long earliest = _checksDue.Earliest(Environment.TickCount64);
         while (!Stopped)
         {
-            if (Returning)
+            if (AutoFightTask.IsReturningToFightPoint)
             {
                 if (!_returned) InterruptForReturn();
                 earliest = _checksDue.Earliest(Environment.TickCount64);

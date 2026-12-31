@@ -896,15 +896,7 @@ public class AutoFightTask : ISoloTask
         //旋转次数
         var rotationLimit = _taskParam.RotaryFactor == 1 ? 500 : _taskParam.FinishDetectConfig.RotationMode && _taskParam.FinishDetectConfig.RotateFindEnemyEnabled ? 50 : 6;
 
-        var servantFight = servant == null ? null : PathExecutor.CurrentCooperativeFight;
-        // check、连按和战中回点共用本场战斗令牌。全队结束时无需等下一次主循环普攻。
-        if (servantFight != null)
-        {
-            _ct = cts2.Token;
-            _skipFlag = _totolyFlag = false;
-        }
-        var (__quorumCoordinator, __onAllFightDone) = StartSharedFightEndCoordination(servant, servantFight == null ? null : cts2);
-        var servantEnd = _servantEnd;
+        var (__quorumCoordinator, __onAllFightDone) = StartSharedFightEndCoordination(servant);
 
         // 战斗操作
         var fightTask = Task.Run(async () =>
@@ -914,7 +906,7 @@ public class AutoFightTask : ISoloTask
             // 导致 while 循环条件立即为 true 而退出（联机锄地连续战斗下尤其明显——日志只剩
             // "自动吃药：检测间隔..." 一行，主检测循环根本没进入）。
             FightStatusFlag = true;
-            FightEndTotoly = servantEnd?.Confirmed == true;
+            FightEndTotoly = false;
             _totolyEndCount = 0;
             _2ndEndFlag = false;
             LastEnemySeenAt = DateTime.UtcNow;
@@ -957,7 +949,7 @@ public class AutoFightTask : ISoloTask
 
             #region 基于战斗检测经验值开关万叶拾取功能同步任务
             
-            if (_taskParam.ExpKazuhaPickup && servantEnd == null)
+            if (_taskParam.ExpKazuhaPickup)
             {
                 var systemInfo = TaskContext.Instance().SystemInfo;
                 var captureRect = systemInfo.ScaleMax1080PCaptureRect;
@@ -1006,7 +998,7 @@ public class AutoFightTask : ISoloTask
                 {
                     // 通用版循环：距离触发 + 时间触发并存
                     var rotateFindEnemyEnabled = _taskParam.FinishDetectConfig.RotateFindEnemyEnabled;
-                    var timeTriggerEnabled = servant == null && _taskParam.FinishDetectConfig.ReturnToFightPointTimeTriggerEnabled;
+                    var timeTriggerEnabled = _taskParam.FinishDetectConfig.ReturnToFightPointTimeTriggerEnabled;
                     var intervalMs = _taskParam.FinishDetectConfig.ReturnToFightPointIntervalMs;
                     var triggerDistance = _taskParam.FinishDetectConfig.ReturnToFightPointTriggerDistance;
                     var stopDistance = _taskParam.FinishDetectConfig.ReturnToFightPointStopDistance;
@@ -1027,7 +1019,7 @@ public class AutoFightTask : ISoloTask
                         _returnLoopCts = CancellationTokenSource.CreateLinkedTokenSource(cts2.Token);
                         _generalReturnLoopTask = Task.Run(() => GeneralReturnToFightPointLoopAsync(
                             _returnLoopCts.Token, intervalMs, triggerDistance, stopDistance,
-                            timeTriggerEnabled, timeTriggerSeconds, rotateFindEnemyEnabled, servant), _returnLoopCts.Token);
+                            timeTriggerEnabled, timeTriggerSeconds, rotateFindEnemyEnabled), _returnLoopCts.Token);
                     }
                     else
                     {
@@ -1095,7 +1087,6 @@ public class AutoFightTask : ISoloTask
                     
                     for (var i = 0; i < combatCommands.Count; i++)
                     {
-                        if (servantEnd?.Confirmed == true) break;
                         if (_skipFlag)
                         { 
                             await Task.Delay(100, cts2.Token);
@@ -1464,7 +1455,6 @@ public class AutoFightTask : ISoloTask
                             if (servant.TeamFinished)
                             {
                                 _sharedFightEndResolved = fightEndFlag = true;
-                                servantEnd?.TryFinish(teamConfirmed: true);
                                 break;
                             }
                             lastFightName = command.Name;
@@ -1794,12 +1784,7 @@ public class AutoFightTask : ISoloTask
         var fightCompleted = false;
         try
         {
-        try { await fightTask; }
-        catch (Exception ex) when (servantEnd?.Confirmed == true && !ct.IsCancellationRequested &&
-                                   AutoFightHandler.IsFightCancellation(ex))
-        {
-            // 终态打断了 check 或战斗命令。路线取消、复苏和其他故障仍由外层处理。
-        }
+        await fightTask;
         await WaitForRewardEndDetectionTaskAsync(rewardTimeoutEndTask);
         fightCompleted = !ct.IsCancellationRequested;
 
@@ -1868,17 +1853,6 @@ public class AutoFightTask : ISoloTask
         }
 
         ct.ThrowIfCancellationRequested();
-        if (servantFight != null && servantEnd?.Confirmed == true)
-        {
-            // 战斗令牌已取消，后续聚物和寻路复用的角色必须恢复使用外层令牌。
-            combatScenes.BeforeTask(ct, _taskParam);
-            PathingConditionConfig.CombatScenesGoBackUp = combatScenes;
-            FightEndTotoly = true;
-            FightEndFlag = true;
-            servantFight.ReturnAfterServantFight = true;
-            Logger.LogInformation("仆人特化 联机战斗已结束，跳过战后扫描和吃药，按地图追踪设置回点");
-            return;
-        }
         if (_taskParam.KazuhaPickupEnabled && _taskParam.ExpKazuhaPickup && _expDetector != null && !_expDetector.HasDetectedExperience && (combatScenes.GetAvatars().Select( a => a.Name).Contains("枫原万叶") || combatScenes.GetAvatars().Select( a => a.Name).Contains("琴")))
         {
             TaskControl.Logger.LogInformation("基于怪物经验判断：{text} 经验值显示","等待");
@@ -2269,26 +2243,22 @@ public class AutoFightTask : ISoloTask
     // 仅当 IsEnabled（联机+连接+房主开关）时启用；单机/开关关时三字段保持默认，CheckFightFinish 行为一字不变。
     private volatile bool _quorumVoted;            // 本地是否已投过 done 票（每场战斗一次）
     private volatile bool _sharedFightEndResolved; // 广播、ACK、查询或有界本地兜底任一终态已确认
-    private Servant.ServantFightEnd? _servantEnd;
     private string _currentFightSyncKey = "";      // 本场战斗 syncKey
 
     // === 共享战斗配额结束同步：订阅 AllFightDone + 上报参与者（subscribe-before-action）===
     // 仅当 IsEnabled（联机+连接+房主开关）时启用；否则三字段保持默认，全程零回归。
     private (MultiplayerCoordinator? Coordinator, Action<string>? AllFightDoneHandler) StartSharedFightEndCoordination(
-        Servant.ServantSession? servant = null, CancellationTokenSource? servantCombat = null)
+        Servant.ServantSession? servant = null)
     {
         _quorumVoted = false;
         _sharedFightEndResolved = false;
         _currentFightSyncKey = "";
 
         var coordinator = PathExecutor.CurrentMultiplayerCoordinator;
-        var voting = SharedFightEndQuorumDecisions.IsEnabled(
+        if (!SharedFightEndQuorumDecisions.IsEnabled(
                 coordinator != null,
                 coordinator?.IsConnected ?? false,
-                coordinator?.EffectiveConfig.SharedFightEndQuorumEnabled ?? false);
-        var servantEnd = servantCombat == null ? null : new Servant.ServantFightEnd(servantCombat, voting);
-        _servantEnd = servantEnd;
-        if (!voting)
+                coordinator?.EffectiveConfig.SharedFightEndQuorumEnabled ?? false))
         {
             return (coordinator, null);
         }
@@ -2300,21 +2270,20 @@ public class AutoFightTask : ISoloTask
 
         Action<string> onAllFightDone = key =>
         {
-            if (key != _currentFightSyncKey || servantEnd != _servantEnd)
+            if (key != _currentFightSyncKey)
             {
                 return;
             }
 
             _sharedFightEndResolved = true;
             FightEndTotoly = true; // 立即打断仍在酣战的主循环
-            servantEnd?.TryFinish(teamConfirmed: true);
             Logger.LogInformation("[联机][结束配额] 收到全队战斗结束广播，结束本场战斗 syncKey={Key}", _currentFightSyncKey);
         };
 
         coordinator.Client.AllFightDone += onAllFightDone;
         // 先订阅再上报参与者（配额分母）；与投票同源 syncKey 保证一致
         var registration = coordinator.ReportFightParticipantAsync(_currentFightSyncKey);
-        servant?.TrackVotes(coordinator, _currentFightSyncKey, registration, servantEnd);
+        servant?.TrackVotes(coordinator, _currentFightSyncKey, registration);
         Logger.LogInformation("[联机][结束配额] 已启用，订阅 AllFightDone 并上报参与者 syncKey={Key}", _currentFightSyncKey);
         return (coordinator, onAllFightDone);
     }
@@ -2332,7 +2301,6 @@ public class AutoFightTask : ISoloTask
         // 战斗离开时停止 ACK/查询恢复循环；其 finally 会释放 CTS。
         try { _sharedFightEndRecoveryCts?.Cancel(); }
         catch (Exception ex) { Logger.LogDebug(ex, "[联机][结束配额] 停止终态恢复循环时取消异常"); }
-        _servantEnd = null;
     }
 
     /// <summary>
@@ -2343,12 +2311,7 @@ public class AutoFightTask : ISoloTask
     private bool TryCoordinateSharedFightEnd()
     {
         var coordinator = BetterGenshinImpact.GameTask.AutoPathing.PathExecutor.CurrentMultiplayerCoordinator;
-        if (_servantEnd is { } servantEnd)
-        {
-            if (servantEnd.TryFinish(teamConfirmed: false)) return true;
-            if (coordinator == null) return false;
-        }
-        else if (!SharedFightEndQuorumDecisions.IsEnabled(
+        if (!SharedFightEndQuorumDecisions.IsEnabled(
                 coordinator != null,
                 coordinator?.IsConnected ?? false,
                 coordinator?.EffectiveConfig.SharedFightEndQuorumEnabled ?? false))
@@ -2379,7 +2342,6 @@ public class AutoFightTask : ISoloTask
         catch (Exception ex) { Logger.LogDebug(ex, "[联机][结束配额] 重启终态恢复循环时取消异常"); }
 
         var recoveryCts = CancellationTokenSource.CreateLinkedTokenSource(_ct);
-        var servantEnd = _servantEnd;
         _sharedFightEndRecoveryCts = recoveryCts;
         _ = Task.Run(async () =>
         {
@@ -2444,19 +2406,16 @@ public class AutoFightTask : ISoloTask
 
                     firstAttempt = false;
 
-                    if (token.IsCancellationRequested || servantEnd != _servantEnd) return;
                     if (terminal)
                     {
                         _sharedFightEndResolved = true;
                         FightEndTotoly = true;
-                        servantEnd?.TryFinish(teamConfirmed: true);
                         Logger.LogInformation(
                             "[联机][结束配额] 通过 ACK/权威查询恢复终态，结束本场战斗 syncKey={Key}", syncKey);
                         return;
                     }
 
-                    // 仆人联机投票未通过时继续战斗，仍由整场战斗超时兜底。
-                    if (servantEnd == null && stopwatch.ElapsedMilliseconds >= SharedFightEndRecoveryMaxWaitMs)
+                    if (stopwatch.ElapsedMilliseconds >= SharedFightEndRecoveryMaxWaitMs)
                     {
                         // 网络完全不可用时无法再获得全队权威状态；本地结束是有界安全兜底，
                         // 防止一帧广播丢失把本场战斗拖到 FightTimeout。
@@ -2498,7 +2457,7 @@ public class AutoFightTask : ISoloTask
         // 共享战斗配额结束（multiplayer-shared-fight-end-quorum-sync spec, design §11.4）：
         // 已投票 → 不再按 L 做视觉检测（OpenPartySetupScreen），无论是否已收到广播（根除 D3 的"结束前多 L 一次"）。
         //   - 已收到广播，或 ACK/查询/有界兜底已解决 → return true 真结束；
-        //   - 尚未解决 → return false 继续战斗。联机仆人特化不将 12 秒恢复窗口超时视作投票成功。
+        //   - 尚未解决 → return false 继续短暂等待恢复链，不再等整场 FightTimeout。
         // _quorumVoted 仅在功能启用时被置 true，单机/开关关时恒 false → 零回归。
         if (_quorumVoted)
         {
@@ -2571,13 +2530,13 @@ public class AutoFightTask : ISoloTask
             {
                 TaskControl.Logger.LogError(ex, "SeekAndFightAsync 方法发生异常");
                 _totolyFlag = false;
-                return _servantEnd is not { Confirmed: false };
+                return true;
             }
             
             if (result != null)
             {
                 _totolyFlag = false;
-                return result.Value && (_servantEnd == null || TryCoordinateSharedFightEnd());
+                return result.Value;
             }
         }
         
@@ -3773,8 +3732,7 @@ public class AutoFightTask : ISoloTask
         double stopDistance,
         bool timeTriggerEnabled,
         int timeTriggerSeconds,
-        bool rotateFindEnemyEnabled,
-        Servant.ServantSession? servant)
+        bool rotateFindEnemyEnabled)
     {
         const int distanceTolerance = 2;  // 触发 / 停止判定连续命中次数容差，过滤位置识别瞬时误差
         var lastReturnAt = DateTime.MinValue;
@@ -3817,15 +3775,16 @@ public class AutoFightTask : ISoloTask
 
                 // 派蒙可见性校验：战斗激烈时派蒙图标可能被遮挡 → GetPosition 不可靠 → 跳过本轮。
                 // 不污染 triggerHitCount（连续计数仅在能可靠测量距离时才累加）。
+                using var screen = CaptureToRectArea();
+                if (!Bv.IsInMainUi(screen))
+                {
+                    TaskControl.Logger.LogDebug("[AutoFight][回点] 派蒙不可见（战斗界面遮挡），本轮跳过测距");
+                    continue;
+                }
+
                 OpenCvSharp.Point2f currentPos;
                 try
                 {
-                    using var screen = CaptureToRectArea();
-                    if (!Bv.IsInMainUi(screen))
-                    {
-                        TaskControl.Logger.LogDebug("[AutoFight][回点] 派蒙不可见（战斗界面遮挡），本轮跳过测距");
-                        continue;
-                    }
                     if (useTrustedPosition)
                     {
                         if (returnPosition == null || !ReferenceEquals(returnWaypoint, fightWaypoint))
@@ -3918,14 +3877,6 @@ public class AutoFightTask : ISoloTask
 
                 try
                 {
-                    if (distanceTriggered && servant != null)
-                    {
-                        // 测距已确认。等主循环普攻让出输入后直接移动，不再等下一轮测距。
-                        await servant.WaitForNormalAttackAsync(token);
-                        if (token.IsCancellationRequested || FightEndTotoly ||
-                            AutoFightSeekDecisions.ShouldStopReturnForTeleport(IsTeleportingToStatue)) return;
-                        if (!ReferenceEquals(fightWaypoint, FightWaypoint)) continue;
-                    }
                     fightWaypoint.MoveMode = MoveModeEnum.Walk.Code;
                     if (distanceTriggered)
                     {
@@ -3996,10 +3947,6 @@ public class AutoFightTask : ISoloTask
                 catch (Exception ex)
                 {
                     TaskControl.Logger.LogError(ex, "[AutoFight][回点] MoveTo 异常，本轮跳过");
-                }
-                finally
-                {
-                    if (distanceTriggered) servant?.FinishDistanceReturn();
                 }
             }
         }

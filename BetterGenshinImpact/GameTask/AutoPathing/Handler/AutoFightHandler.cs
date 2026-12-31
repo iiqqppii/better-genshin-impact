@@ -62,7 +62,7 @@ internal class AutoFightHandler : IActionHandler
         }
     }
 
-    internal static bool IsFightCancellation(Exception ex)
+    private static bool IsFightCancellation(Exception ex)
     {
         if (ex is OperationCanceledException or NormalEndException) return true;
         if (ex is not AggregateException aggregate || aggregate.InnerExceptions.Count == 0) return false;
