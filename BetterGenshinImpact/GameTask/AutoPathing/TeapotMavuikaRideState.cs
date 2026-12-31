@@ -6,10 +6,7 @@ namespace BetterGenshinImpact.GameTask.AutoPathing;
 
 internal enum TeapotMavuikaIcon { Unknown, Boardable, Riding, SkillReady, Cooldown }
 internal enum MavuikaBoardOutcome { Confirmed, DistanceInsufficient, Unconfirmed }
-internal readonly record struct MavuikaBoardResult(int Presses, MavuikaBoardOutcome Outcome, bool SkillPressSent)
-{
-    internal bool ContinueIntoRouteFlight(bool requested) => requested && Outcome == MavuikaBoardOutcome.Confirmed;
-}
+internal readonly record struct MavuikaBoardResult(int Presses, MavuikaBoardOutcome Outcome, bool SkillPressSent);
 
 // 仅用于接力选人，不能授权按 E。切人会清理骑行状态，但不应抹掉刚看到的上车图标。
 internal sealed class TeapotMavuikaBoardAccess
@@ -94,6 +91,16 @@ internal sealed class TeapotMavuikaRideState
     }
 
     internal bool Active { get; private set; }
+    private bool _climbDropSent;
+
+    // 跨点共用同一轮骑乘记录，短暂失识或重复确认不恢复 X 额度。
+    internal bool CanDropFromClimb => Active && !_climbDropSent;
+    internal bool TryDropFromClimb()
+    {
+        if (!CanDropFromClimb) return false;
+        _climbDropSent = true;
+        return true;
+    }
     internal bool Missing => Active && _missingFrames > 0;
     internal bool CanProbeCooldown => Active && _missingFrames >= 3 && _lastFrame - _missingSince >= ConfirmationMs;
 
@@ -186,6 +193,7 @@ internal sealed class TeapotMavuikaRideState
         if (icon == TeapotMavuikaIcon.Riding)
         {
             ConfirmBoarded();
+            if (!Active) _climbDropSent = false;
             Active = true;
             _missingFrames = _boardableFrames = 0;
             _cooldownFrames = 0;

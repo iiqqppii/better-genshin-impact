@@ -22,6 +22,63 @@ public partial class PathExecutor
 {
     private bool ProtectTeapotFooting => !PartyConfig.UseNewHurrySystem && !string.IsNullOrEmpty(PartyConfig.TeapotHurryOnAvatar) && _combatScenes != null;
 
+    private readonly MavuikaGroundAirGuard _mavuikaGroundAir = new();
+
+    internal static bool? ReadMavuikaGroundSpace(ImageRegion frame) =>
+        frame.Width > 1584 && frame.Height > 1028
+            ? MavuikaGroundAirGuard.HasAirIndicator(frame.SrcMat.At<Vec3b>(1028, 1584)) : null;
+
+    private bool CheckMavuikaGroundAir(TeapotHurryOnState point, TeapotMavuikaRideState ride,
+        ImageRegion frame, long frameTick, string originalMove)
+    {
+        if (!ContinuousTravelDecisions.FreshArrivalFrame(frameTick, Environment.TickCount64)) return _mavuikaGroundAir.Landing;
+        var active = ReadStopAvatar(frame);
+        bool? white = active == null ? null : active.Name != "玛薇卡" ? false :
+            IsPossessed(frame) || SwimmingConfirm(frame) ? null : ReadMavuikaGroundSpace(frame);
+        // 只有已确认骑乘时才处理意外贴墙。路线要求攀爬时不抢按 X。
+        bool pause = ApplyGroundAirFrame(_mavuikaGroundAir, point, white, frameTick, Environment.TickCount64, ct);
+        if (pause || !white.HasValue || active?.Name != "玛薇卡" || !ride.CanDropFromClimb) return pause;
+        if (!TryDropMavuikaClimb(ride, originalMove, Bv.GetMotionStatus(frame), frameTick, Environment.TickCount64, ct)) return false;
+        point.RequestHurryStop();
+        point.TravelDistance.Invalidate();
+        return true; // 等下一张画面，不再使用本帧发其他动作。
+    }
+
+    internal static bool TryDropMavuikaClimb(TeapotMavuikaRideState ride, string move, MotionStatus motion,
+        long frameTick, long now, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (move == MoveModeEnum.Climb.Code || move == MoveModeEnum.Fly.Code || motion != MotionStatus.Climb ||
+            !ContinuousTravelDecisions.FreshArrivalFrame(frameTick, now) || !ride.TryDropFromClimb()) return false;
+        InputHub.Foreground.SimulateAction(GIActions.Drop);
+        Logger.LogInformation("自动赶路：玛薇卡检测到攀爬，本轮首次按 X 脱离");
+        return true;
+    }
+
+    internal static bool ApplyGroundAirFrame(MavuikaGroundAirGuard guard, TeapotHurryOnState point,
+        bool? white, long frameTick, long now, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        bool plunge = guard.Observe(white, frameTick, now);
+        if (white == false && !point.HurryInputBusy && !point.MavuikaJumpSettling(frameTick) &&
+            ContinuousTravelDecisions.FreshArrivalFrame(frameTick, now)) point.MwktiaoIn = false;
+        if (plunge)
+        {
+            point.RequestHurryStop();
+            point.TravelDistance.Invalidate();
+            BrakeTeapotTravel();
+            InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
+            Logger.LogInformation("自动赶路：玛薇卡地面赶路 2 秒保护，第二键位白点持续亮，已发送下落攻击，等待白点消失");
+        }
+        return guard.Landing;
+    }
+
+    internal static void BrakeApproach(TeapotHurryOnState point, TeapotApproachAction action, double radius, bool skillConfirmed)
+    {
+        point.BeginApproachStop(action, Math.Min(4, radius), skillConfirmed);
+        BrakeTeapotTravel();
+    }
+
     private static void BrakeTeapotTravel()
     {
         InputHub.Foreground.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
@@ -67,7 +124,10 @@ public partial class PathExecutor
     private async Task<TeapotFooting> ReadTeapotFootingAsync(Avatar? avatar, TeapotTravelStopState state, ImageRegion frame, CancellationToken token)
     {
         if (avatar == null) return TeapotFooting.Unknown;
-        var motion = Bv.GetMotionStatus(frame);
+        // 地面保护生效时，停车复核只等待白点消失，不另发普攻或提前下车。
+        bool groundSpace = avatar.Name == "玛薇卡" && _relayActionPoint?.UseGroundAirGuard == true;
+        if (groundSpace && ReadMavuikaGroundSpace(frame) != false) return TeapotFooting.Transition;
+        var motion = groundSpace ? MotionStatus.Normal : Bv.GetMotionStatus(frame);
         if (!TeapotRelayDecisions.Supported(avatar.Name))
             return motion == MotionStatus.Normal && !SwimmingConfirm(frame) ? TeapotFooting.OtherRole : TeapotFooting.Unknown;
         if (motion == MotionStatus.Fly) return TeapotFooting.Airborne; // 不依赖技能图标，实际空中必须先落地。
@@ -196,22 +256,37 @@ public partial class PathExecutor
                     return false;
                 }
                 BrakeTeapotTravel();
+                if (SoloTravelPoint)
+                {
+                    if (point != null && (point.DirectFight || ContinuousTravelDecisions.PlainPath(CurWaypoint.Item2)))
+                    {
+                        point.BeginOrdinaryFallback();
+                        return false;
+                    }
+                    throw new TravelPointFailure("赶路角色落地或技能退出未确认");
+                }
                 throw new RetryException("赶路角色落地/技能退出未确认，恢复后重试路线");
         }
         return false;
     }
 
     private TeapotTravelDistance.GroundPlan GroundPlan(TeapotHurryOnState point, Waypoint waypoint,
-        Waypoint? next, double? nextDistance, string role) => point.TravelDistance.PlanGround(
-            PartyConfig.TravelMode, waypoint, next, nextDistance, role, PartyConfig.GetTeapotDistance(role),
+        Waypoint? next, double? nextDistance, string role)
+    {
+        int start = PartyConfig.GetTeapotDistance(role);
+        var span = point.RouteFor(role);
+        if (span.HasValue && !(role == "玛薇卡" && next != null && ReferenceEquals(next, point.MavuikaBridgeTarget)))
+            return point.TravelDistance.PlanGround(span.Value, role, start);
+        return point.TravelDistance.PlanGround(PartyConfig.TravelMode, waypoint, next, nextDistance, role, start,
             RelayTurnTooSharp(waypoint, next, role), point.Bridges(next, role));
+    }
 
     // 接近时收回技能任务。只允许已在前进的普通地面路段边走边复核。
     private async Task<bool> HandleTeapotStoppingFrameAsync(TeapotHurryOnState point, WaypointForTrack waypoint,
         Waypoint? next, double? nextDistance, string originalMove, double distance, bool fresh, ImageRegion frame, long frameTick,
         Point2f position, Point2f? previousPosition, long previousTick, bool allowWalking)
     {
-        if (!ProtectTeapotFooting || point.TravelStopReady ||
+        if (!ProtectTeapotFooting || point.TravelStopReady || point.OrdinaryFallback ||
             point.OrdinaryMoveOnly && point.ApproachAction != TeapotApproachAction.None) return false;
         // 已交接的慢走按下一段规划退出距离，独立慢行仍立即收回残留技能。
         bool groundTravel = TeapotRelayDecisions.GroundTravel(originalMove) || point.CarryWalk;
@@ -272,8 +347,9 @@ public partial class PathExecutor
         if (entering)
         {
             if (avatar == null || !TeapotRelayDecisions.Supported(avatar.Name)) return false;
+            var plan = groundTravel ? GroundPlan(point, waypoint, next, nextDistance, avatar.Name) : default;
             bool needsExit = groundTravel
-                ? point.NeedsGroundExit(GroundPlan(point, waypoint, next, nextDistance, avatar.Name), avatar.Name, distance, point.StartingTravel)
+                ? point.NeedsGroundExit(plan, avatar.Name, distance, point.StartingTravel)
                 : TeapotTravelStopDecisions.NeedsStop(PartyConfig.TravelMode, waypoint, next, nextDistance, distance,
                     RelayTurnTooSharp(waypoint, next, avatar.Name), TeapotTravelStopDecisions.RequiresFineFooting(waypoint, waypoint.CombatScript),
                     avatar.Name, PartyConfig.GetTeapotDistance(avatar.Name));
@@ -291,6 +367,9 @@ public partial class PathExecutor
                 TeapotTravelStopState.CanReviewDuringNavigation(waypoint, originalMove, avatar.Name);
             point.HurryOnLogo = false;
             point.SuppressOrdinarySprint();
+            if (plan.Span is { } span)
+                Logger.LogDebug("连续赶路：{Name} 准备退出，原因 {Reason}，本点余程 {Distance:F1}，到边界 {Total:F1}，制动距离 {Exit:F1}",
+                    avatar.Name, span.End, distance, plan.Remaining(distance), plan.ExitDistance);
             Logger.LogDebug("自动赶路：{Name} 进入停车确认区，剩余距离 {Distance:F1}，模式 {Mode}，当前 {Current}/{Action}/{Move}，下一点 {Next}/{NextAction}/{NextMove}，间距 {Gap:F1}，急转 {Sharp}",
                 avatar.Name, distance, PartyConfig.TravelMode, waypoint.Type, waypoint.Action, originalMove,
                 next?.Type, next?.Action, next?.MoveMode, nextDistance, RelayTurnTooSharp(waypoint, next, avatar.Name));
@@ -312,7 +391,7 @@ public partial class PathExecutor
             {
                 point.TravelStopReady = true;
                 point.ConfirmTravelStopped();
-                point.MwktiaoIn = point.MavuikaFlightNeedsFinish = false;
+                point.MwktiaoIn = false;
                 if (TeapotRelayDecisions.CanRestoreApproachSprint(PartyConfig.TravelMode, waypoint, originalMove, true, false))
                     point.RestoreOrdinarySprint();
                 Logger.LogInformation("自动赶路：{Name} 停车状态已确认，继续定位", state.Role ?? avatar?.Name);
@@ -364,7 +443,7 @@ public partial class PathExecutor
         bool walking = state.Walking;
         state.StopWalking();
         point.TravelStopReady = true;
-        point.MwktiaoIn = point.MavuikaFlightNeedsFinish = false;
+        point.MwktiaoIn = false;
         if (point.ApproachAction != TeapotApproachAction.None) point.SuppressOrdinarySprint();
         else if (TeapotRelayDecisions.CanRestoreApproachSprint(PartyConfig.TravelMode, waypoint, originalMove, true, false))
             point.RestoreOrdinarySprint();
@@ -409,7 +488,11 @@ public partial class PathExecutor
                 using var ready = CaptureToRectArea();
                 if (IsPossessed(ready)) return true;
                 if (ReadStopAvatar(ready)?.Name == "玛薇卡") break;
-                if (attempt >= 4) throw new RetryException("下落攻击前未确认玛薇卡出战，重新核对路线");
+                if (attempt >= 4)
+                {
+                    if (SoloTravelPoint) throw new TravelPointFailure("下落攻击前未确认玛薇卡出战");
+                    throw new RetryException("下落攻击前未确认玛薇卡出战，重新核对路线");
+                }
                 await Delay(100, token);
             }
         }
@@ -491,7 +574,9 @@ public partial class PathExecutor
                     Logger.LogInformation("动作：原地复核确认 {Role} 已落地，位置 ({X:F1},{Y:F1})，继续当前路线", role, position.X, position.Y);
                     return true;
                 case TeapotTravelStopStep.Failed:
-                    throw new RetryException($"原地恢复后仍无法确认安全续行，出战 {role ?? "未知"}，状态 {footing}，定位有效 {TrustedMiniMapPosition.IsValid(position)}，重试路线");
+                    var reason = $"原地复核仍未确认落地，出战 {role ?? "未知"}，状态 {footing}，定位有效 {TrustedMiniMapPosition.IsValid(position)}";
+                    if (SoloTravelPoint) throw new TravelPointFailure(reason);
+                    throw new RetryException($"{reason}，重试路线");
             }
         }
     }

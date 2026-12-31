@@ -147,7 +147,28 @@ public sealed class ArtifactsGroupPurchaseIntegrationTests
             Assert.Equal(uid, start.Context!.HostUid);
             Assert.Equal(new[] { uid }.Concat(holders.Skip(3 * index).Take(3)), start.Context.MemberNames.Keys);
             Assert.Equal(index + 1, result.View!.ActiveRounds!.Count);
+            Assert.Equal((manual ? targets : mains).Skip(index + 1), result.View.PendingQueue);
         }
+    }
+
+    [Fact]
+    public async Task PurchaseQueueFollowsManualPriorityRatherThanMemberOrderOnBothClients()
+    {
+        var (h, code, clients) = await Room(roomType: ControlRoomType.Purchase);
+        var monitor = await JoinMonitor(h, code);
+        var holders = Uids[4..];
+        await Sync(h, monitor, new(code, false, false, 0, Settings: new([.. holders])));
+        foreach (var uid in holders) await Sync(h, clients[uid], new(code, true, true, 1));
+        var first = await Sync(h, clients[Uids[0]], new(code, true, true, 1, "A"));
+        Assert.Equal(Uids[1..4], first.View!.PendingQueue);
+
+        Assert.True((await Manual(h, monitor, new(code, [Uids[3]]))).Accepted);
+        var expected = new[] { Uids[3], Uids[1], Uids[2] };
+        var observed = await Sync(h, monitor, new(code, false, false, 0));
+        Assert.Equal(expected, observed.View!.PendingQueue);
+        Assert.Equal(Uids[..4], observed.View.Members.Where(m => m.Role == "main").Select(m => m.Uid));
+        var executor = await Sync(h, clients[Uids[0]], new(code, true, true, 1, "A"));
+        Assert.Equal(expected, executor.View!.PendingQueue);
     }
 
     [Theory]
@@ -1739,6 +1760,48 @@ public sealed class ArtifactsGroupPurchaseIntegrationTests
         var late = await Sync(h, clients[a], new(code, true, false, 37, Acknowledged: [stop.Id]));
         Assert.Equal(next.Id, Assert.Single(late.Instructions.Where(i => i.Kind == "StartRound")).Id);
         Assert.Equal(next.RoundId, late.View!.CurrentRoundId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CompletedHoldersCanRegisterBeforeNextMainUnlessStopped(bool stopped)
+    {
+        var (h, code, clients) = await Room();
+        var holders = Uids.Skip(4).ToArray();
+        Task<ControlRoomResult> Report(string uid, int generation) => Command<ControlRoomResult>(h, clients[uid],
+            "control.reportOnlineEvent", new { roomCode = code, generation, isOnlineReady = true });
+        Task<PurchaseSyncReply> Poll(string uid, int generation, bool online, string[]? ack = null) =>
+            Sync(h, clients[uid], new(code, true, online, generation, Acknowledged: ack, AutomaticHolderOnline: online, RecoveryVersion: 1));
+        await Sync(h, clients[holders[0]], new(code, true, false, 0, Settings: new([.. holders])));
+        foreach (var uid in holders)
+        {
+            Assert.True((await Report(uid, 1)).Success);
+            Assert.True((await Poll(uid, 1, true)).Registration!.Registered);
+        }
+        foreach (var uid in Uids.Take(4))
+        {
+            Assert.True((await Report(uid, 1)).Success);
+            await Sync(h, clients[uid], new(code, true, true, 1, "B", RecoveryVersion: 1));
+        }
+        var ended = (await Poll(holders[0], 1, true)).View!;
+        Assert.True(ended.Ended);
+        foreach (var uid in holders)
+        {
+            var pending = await Poll(uid, 1, true);
+            Assert.Contains(pending.Instructions, i => i.Kind == "CompletionAction");
+            var ack = pending.Instructions.Select(i => i.Id).ToArray();
+            await Poll(uid, 1, false, ack);
+            await Poll(uid, 1, false, ack); // 首次回执丢失，旧代次重传不能变成人工撤回。
+            if (stopped && uid == holders[0]) await StopPurchase(h, clients[Uids[0]], code, uid);
+            Assert.True((await Report(uid, 2)).Success);
+            var next = await Poll(uid, 2, true);
+            Assert.Equal(!stopped || uid != holders[0], next.Registration!.Registered);
+            Assert.Equal(ended.BatchId, next.View!.BatchId);
+            Assert.True(next.View.Ended);
+            Assert.DoesNotContain(next.Instructions, i => i.Kind == "StartRound");
+            Assert.Equal(next.Registration.Registered, (await Poll(uid, 2, true)).Registration!.Registered);
+        }
     }
 
     [Theory]

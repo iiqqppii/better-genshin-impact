@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using BetterGenshinImpact.GameTask.AutoFight.Model;
 using BetterGenshinImpact.GameTask.AutoPathing;
 using BetterGenshinImpact.GameTask.AutoPathing.Model;
+using BetterGenshinImpact.GameTask.Common.BgiVision;
 
 namespace BetterGenshinImpact.UnitTest.GameTaskTests.AutoPathingTests;
 
@@ -42,22 +43,23 @@ public class TeapotHurryDistanceTests
             Assert.Null(TeapotRelayDecisions.Choose("奥黛塔", candidates, _ => TravelAvailability.Cooling));
         }
         Assert.True(turn.NeedsExit(turn.ExitDistance));
-        Assert.True(fight.NeedsExit(fight.ExitDistance));
+        Assert.False(fight.NeedsExit(fight.ExitDistance));
         Assert.False(turn.NeedsExit(turn.ExitDistance + 1));
         Assert.Empty(TeapotRelayDecisions.StartupCandidates(role, null, [role], configured, settings.GetTeapotDistance, _ => true));
         Assert.Equal(300, distance.PlanGround("连续赶路", point, next, 60, role, 300, true).StartDistance);
     }
 
     [Fact]
-    public void F021FightAndScriptKeepTheirActiveBrakingDistances()
+    public void F021FightAllowsDirectEntryButUnresolvedScriptKeepsBrakingDistance()
     {
         var distance = new TeapotTravelDistance();
         var target = new Waypoint { MoveMode = "dash", Action = "fight" };
         var fight = distance.PlanGround("连续赶路", target, null, null, "玛薇卡", 45, false);
-        Assert.Equal(10, fight.ExitDistance);
+        Assert.Equal(0, fight.ExitDistance);
         Assert.False(fight.NeedsExit(10.1));
-        Assert.True(fight.NeedsExit(10));
+        Assert.False(fight.NeedsExit(10));
         Assert.False(fight.NeedsExit(45, starting: true));
+        Assert.True(distance.PlanGround("精准靠近", target, null, null, "玛薇卡", 45, false).NeedsExit(10));
         target.Action = "combat_script";
         var script = distance.PlanGround("连续赶路", target, null, null, "玛薇卡", 45, false);
         Assert.True(script.NeedsExit(88.8, starting: true));
@@ -524,130 +526,127 @@ public class TeapotHurryDistanceTests
     }
 
     [Theory]
-    [InlineData(true, 0, true)] // 飞行路点确认上车后直接接入计划飞行
-    [InlineData(true, 1, false)]
-    [InlineData(true, 2, false)]
-    [InlineData(false, 0, false)] // 地面上车不进入路线飞行
-    public void OnlyConfirmedBoardContinuesIntoRequestedRouteFlight(bool requested, int outcome, bool expected) =>
-        Assert.Equal(expected, new MavuikaBoardResult(6, (MavuikaBoardOutcome)outcome, true).ContinueIntoRouteFlight(requested));
-
-    [Fact]
-    public void ZC012AndA006FirstFlightSampleCannotEndFlightOrTriggerAnotherJump()
+    [InlineData(true, true, 600, 3, 1)]
+    [InlineData(false, true, 0, 0, 1)]
+    [InlineData(true, false, 20, 0, 0)]
+    public async Task RouteFlightUsesOriginalSkillSequenceWithoutWaitingForBoardIcon(bool board, bool notFlying,
+        int duration, int presses, int reads)
     {
-        var monitor = new MwkFlyJumpDecisions.FlightMonitor(1);
-        var missing = MwkFlyJumpDecisions.FlightCue.Missing;
-        var riding = MwkFlyJumpDecisions.ClassifyFlightCue(true, true, 250, 252, 251);
-        Assert.Equal(MwkFlyJumpDecisions.FlightCue.Motorcycle, riding);
-        Assert.Equal(MwkFlyJumpDecisions.FlightAction.Continue, monitor.Observe(missing, 2, false)); // 625ms
-        Assert.Equal(MwkFlyJumpDecisions.FlightAction.Continue, monitor.Observe(missing, 2, false));
-        Assert.Equal(MwkFlyJumpDecisions.FlightAction.Continue, monitor.Observe(missing, 3, false));
-        Assert.Equal(MwkFlyJumpDecisions.FlightAction.Continue, monitor.Observe(riding, 4, false));
-        Assert.Equal(MwkFlyJumpDecisions.FlightAction.Continue, monitor.Observe(missing, 5, false));
-        Assert.Equal(MwkFlyJumpDecisions.FlightAction.FinishJump, monitor.Observe(riding, 6, true));
-    }
-
-    [Fact]
-    public void RidingArrowAndWhitePixelWithoutFlightPromptCannotAuthorizeFinishJump()
-    {
-        var mounted = MwkFlyJumpDecisions.ClassifyFlightCue(true, false, 255, 255, 255);
-        Assert.Equal(MwkFlyJumpDecisions.FlightCue.Mounted, mounted);
-        var monitor = new MwkFlyJumpDecisions.FlightMonitor(1);
-        Assert.Equal(MwkFlyJumpDecisions.FlightAction.HandOff, monitor.Observe(mounted, 2, true));
-        Assert.False(monitor.FlightConfirmed);
+        int elapsed = 0, probes = 0;
+        var skill = new List<int>();
+        await MwkFlyJumpDecisions.PrepareRouteFlightAsync(board, notFlying, () => skill.Add(elapsed),
+            () => { probes++; return Task.CompletedTask; },
+            (ms, _) => { elapsed += ms; return Task.CompletedTask; }, CancellationToken.None);
+        Assert.Equal(presses == 3 ? new[] { 0, 200, 500 } : Array.Empty<int>(), skill);
+        Assert.Equal(duration, elapsed);
+        Assert.Equal(reads, probes);
     }
 
     [Theory]
-    [InlineData(144.4, false)] // A006 计时结束仍离目标很远
-    [InlineData(40.1, false)]
-    [InlineData(40, true)]
-    [InlineData(0, true)]
-    [InlineData(double.NaN, false)]
-    public void RouteTimerDoesNotCloseWingsFarFromTarget(double remaining, bool expected) =>
-        Assert.Equal(expected, MwkFlyJumpDecisions.CanFinishAtTimeout(remaining));
-
-    [Fact]
-    public void B020MissingPromptDoesNotEndRouteFlightAtOneSecond()
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task CancellingFlightBoardStopsFurtherSkillTaps(int cancelAt)
     {
-        var monitor = new MwkFlyJumpDecisions.FlightMonitor(1);
-        var missing = MwkFlyJumpDecisions.FlightCue.Missing;
-        for (int frame = 2; frame <= 4; frame++)
-            Assert.Equal(MwkFlyJumpDecisions.FlightAction.Continue, monitor.Observe(missing, frame, false));
-        Assert.False(monitor.FlightConfirmed);
-        Assert.Equal(MwkFlyJumpDecisions.FlightAction.Continue, monitor.Observe(MwkFlyJumpDecisions.FlightCue.Motorcycle, 5, false));
-        Assert.True(monitor.FlightConfirmed);
-        Assert.Equal(MwkFlyJumpDecisions.FlightAction.HandOff, monitor.Observe(missing, 6, true));
+        using var stop = new CancellationTokenSource();
+        int presses = 0;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => MwkFlyJumpDecisions.PrepareRouteFlightAsync(
+            true, true, () => presses++, () => Task.CompletedTask,
+            (ms, _) => { if (presses == cancelAt) stop.Cancel(); return Task.CompletedTask; }, stop.Token));
+        Assert.Equal(cancelAt, presses);
     }
 
     [Theory]
-    [InlineData(46, 600)] // 原计划 0ms，仍须等第二跳后刷新
-    [InlineData(65.9, 600)] // B023 原计划 270ms，不应在首次正常检测前释放空格
-    [InlineData(144.3, 3500)]
-    public void RouteFlightKeepsControlUntilTakeoffSettles(double distance, int controlMs) =>
-        Assert.Equal(controlMs, MwkFlyJumpDecisions.FlightControlDuration(MwkFlyJumpDecisions.RouteFlightTime(distance), 600));
+    [InlineData(255, 255, 255, true)]
+    [InlineData(254, 255, 255, false)]
+    [InlineData(255, 250, 255, false)]
+    [InlineData(255, 255, 0, false)]
+    public void MotorcycleFlightUsesOnlyOriginalWhitePixel(byte blue, byte green, byte red, bool expected) =>
+        Assert.Equal(expected, MwkFlyJumpDecisions.IsWhitePoint(blue, green, red));
 
-    [Fact]
-    public void GlidingOrLostPromptHandsOffWithoutClosingTheWings()
+    [Theory]
+    [InlineData("1800", "2124")] // A010
+    [InlineData("1500", "1770")] // A014
+    [InlineData("3000", "3450")]
+    [InlineData("1000", "1200")]
+    [InlineData("", "1000")]
+    [InlineData(null, "1000")]
+    public void OriginalDescentDelayIsAppliedToTheFlightPoint(string? original, string expected) =>
+        Assert.Equal(expected, MwkFlyJumpDecisions.DescentTime(original));
+
+    [Theory]
+    [InlineData(0, 0, 0)] // F028
+    [InlineData(10, 0, 10)] // F026
+    [InlineData(80, 0, 80)] // F027
+    [InlineData(270, 0, 270)]
+    [InlineData(900, 0, 900)]
+    [InlineData(2100, 0, 2100)]
+    [InlineData(2100, 1, 600)]
+    [InlineData(2100, 2, 800)]
+    public async Task RouteFlightStartsTimerAfterSkillReadAndFinishesOnFirstWhiteLoss(int planned, int lostAt, int duration)
     {
-        var monitor = new MwkFlyJumpDecisions.FlightMonitor(10);
-        var glide = MwkFlyJumpDecisions.ClassifyFlightCue(false, true, 255, 255, 255);
-        Assert.Equal(MwkFlyJumpDecisions.FlightCue.Gliding, glide);
-        Assert.Equal(MwkFlyJumpDecisions.FlightAction.Continue, monitor.Observe(glide, 11, false));
-        Assert.Equal(MwkFlyJumpDecisions.FlightAction.Continue, monitor.Observe(glide, 12, false));
-        Assert.Equal(MwkFlyJumpDecisions.FlightAction.HandOff, monitor.Observe(glide, 13, false));
-        foreach (var cue in new[] { glide, MwkFlyJumpDecisions.FlightCue.Missing, MwkFlyJumpDecisions.FlightCue.Unknown })
-            Assert.Equal(MwkFlyJumpDecisions.FlightAction.HandOff, monitor.Observe(cue, null, true));
-        var shortFlight = new MwkFlyJumpDecisions.FlightMonitor(1);
-        Assert.Equal(MwkFlyJumpDecisions.FlightAction.HandOff,
-            shortFlight.Observe(MwkFlyJumpDecisions.FlightCue.Motorcycle, 1, true));
+        long elapsed = 0;
+        var samples = new List<long>();
+        var jumps = new List<long>();
+        bool? Read()
+        {
+            samples.Add(elapsed);
+            return lostAt == 0 || samples.Count - 1 < lostAt;
+        }
+        Task Wait(int ms, CancellationToken token) { elapsed += ms; return Task.CompletedTask; }
+        Task Takeoff() { jumps.Add(elapsed); return Wait(90, CancellationToken.None); }
+        Assert.True(await MwkFlyJumpDecisions.RunRouteFlightAsync(planned, 600, 200, Read,
+            Takeoff, () => jumps.Add(elapsed), Wait, () => elapsed, CancellationToken.None));
+        Assert.Equal(new long[] { 480, 570 + duration }, jumps);
+        Assert.Equal(480, samples[0]);
+        if (lostAt > 0) Assert.Equal(lostAt + 1, samples.Count);
+        for (int i = 1; i < samples.Count; i++) Assert.Equal(1170 + (i - 1) * 200, samples[i]);
     }
 
-    [Fact]
-    public async Task RouteTakeoffJumpsTwiceBeforeFlightTimingStarts()
+    [Theory]
+    [InlineData(null)]
+    [InlineData(false)]
+    public async Task NoWhitePointLeavesOrdinaryGlideInControl(bool? white)
     {
         int elapsed = 0;
-        var jumps = new List<int>();
-        await MwkFlyJumpDecisions.RunRouteTakeoffAsync(_ => jumps.Add(elapsed), (ms, _) =>
-        {
-            elapsed += ms;
-            return Task.CompletedTask;
-        }, CancellationToken.None);
-
-        Assert.Equal(new[] { 0, 150 }, jumps);
-        Assert.Equal(150, elapsed);
-    }
-
-    [Theory]
-    [InlineData(true, 0)]
-    [InlineData(false, 1)]
-    public async Task StoppingRouteBeforeOrBetweenCompleteKeyPressesPreventsFurtherInput(bool before, int expected)
-    {
-        using var route = new CancellationTokenSource();
         int jumps = 0;
-        if (before) route.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            MwkFlyJumpDecisions.RunRouteTakeoffAsync(_ => jumps++, (ms, token) =>
-            {
-                Assert.Equal(route.Token, token);
-                route.Cancel();
-                return Task.CompletedTask;
-            }, route.Token));
-        Assert.Equal(expected, jumps);
+        Assert.False(await MwkFlyJumpDecisions.RunRouteFlightAsync(900, 600, 200, () => white,
+            () => { jumps++; return Task.CompletedTask; }, () => jumps++, (ms, _) => { elapsed += ms; return Task.CompletedTask; },
+            () => elapsed, CancellationToken.None));
+        Assert.Equal(480, elapsed);
+        Assert.Equal(0, jumps);
     }
 
     [Fact]
-    public void LandingRecoveryRequiresAirThenStableGroundAndOnlyAllowsOneRetry()
+    public async Task UnavailableFrameDuringFlightDoesNotEndTheTimerEarly()
     {
-        var evidence = new MwkFlyJumpDecisions.LandingEvidence();
-        Assert.False(evidence.Observe(1000, false, true));
-        Assert.False(evidence.Observe(1200, false, true));
-        Assert.False(evidence.Observe(1300, true, false));
-        Assert.False(evidence.Observe(1400, false, true));
-        Assert.False(evidence.Observe(1500, false, false)); // Mounted 或失识
-        Assert.False(evidence.Observe(1600, false, true));
-        Assert.False(evidence.Observe(1600, false, true));
-        Assert.False(evidence.Observe(2000, false, true)); // 旧帧间隔过长
-        Assert.True(evidence.Observe(2200, false, true));
-        Assert.False(evidence.Observe(2400, false, true));
+        int elapsed = 0, samples = 0, finishes = 0;
+        await MwkFlyJumpDecisions.RunRouteFlightAsync(900, 600, 200, () => ++samples == 1 ? true : null,
+            () => Task.CompletedTask, () => finishes++, (ms, _) => { elapsed += ms; return Task.CompletedTask; },
+            () => elapsed, CancellationToken.None);
+        Assert.Equal(3, samples);
+        Assert.Equal(1380, elapsed);
+        Assert.Equal(1, finishes);
+    }
+
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(1, 0)]
+    [InlineData(2, 1)]
+    [InlineData(3, 1)]
+    public async Task CancellingFlightStopsAllFurtherJumpInput(int cancelAt, int expected)
+    {
+        using var route = new CancellationTokenSource();
+        int elapsed = 0, waits = 0, jumps = 0;
+        if (cancelAt == 0) route.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => MwkFlyJumpDecisions.RunRouteFlightAsync(
+            900, 600, 200, () => true, () => { jumps++; return Task.CompletedTask; }, () => jumps++, (ms, token) =>
+            {
+                elapsed += ms;
+                if (++waits == cancelAt) route.Cancel();
+                return Task.CompletedTask;
+            }, () => elapsed, route.Token));
+        Assert.Equal(expected, jumps);
     }
 
     [Fact]
@@ -663,15 +662,35 @@ public class TeapotHurryDistanceTests
     }
 
     [Fact]
-    public void F017GroundJumpDoesNotRepeatOnSamePointOrWhileClimbing()
+    public void F017RouteJumpAllowsClimbingButNotFlightOrRepeatedSkillJump()
     {
         var point = new PathExecutor.TeapotHurryOnState();
-        Assert.False(point.CanSendRouteJump(false, true));
-        Assert.False(point.CanSendRouteJump(true, false));
-        Assert.True(point.CanSendRouteJump(true, true));
+        Assert.False(point.CanSendRouteJump(MotionStatus.Fly, true));
+        Assert.False(point.CanSendRouteJump(MotionStatus.Normal, false));
+        Assert.False(point.CanSendRouteJump(MotionStatus.Climb, false));
+        Assert.True(point.CanSendRouteJump(MotionStatus.Normal, true));
+        Assert.True(point.CanSendRouteJump(MotionStatus.Climb, true));
         point.GroundJumpSent = true;
-        Assert.False(point.CanSendRouteJump(true, true));
-        Assert.True(new PathExecutor.TeapotHurryOnState().CanSendRouteJump(true, true));
+        Assert.False(point.CanSendRouteJump(MotionStatus.Normal, true));
+        Assert.False(point.CanSendRouteJump(MotionStatus.Climb, true));
+        Assert.True(new PathExecutor.TeapotHurryOnState().CanSendRouteJump(MotionStatus.Normal, true));
+    }
+
+    [Fact]
+    public void ClimbingRouteJumpWaitsForTravelInputAndExitConfirmation()
+    {
+        var action = new TaskCompletionSource<bool>();
+        var point = new PathExecutor.TeapotHurryOnState { SoloAction = action.Task };
+        Assert.False(point.CanSendRouteJump(MotionStatus.Climb, true));
+        action.SetResult(true);
+        point.TravelStopRequested = true;
+        Assert.False(point.CanSendRouteJump(MotionStatus.Climb, true));
+        point.TravelStopRequested = false;
+        point.ObserveSkillTravel(true, 1000, false);
+        Assert.False(point.CanSendRouteJump(MotionStatus.Climb, true));
+        point.ObserveSkillTravel(false, 1100, true);
+        point.ObserveSkillTravel(false, 1300, true);
+        Assert.True(point.CanSendRouteJump(MotionStatus.Climb, true));
     }
 
     [Fact]
@@ -689,7 +708,7 @@ public class TeapotHurryDistanceTests
     }
 
     [Fact]
-    public void OrdinaryGlideWaitsForANewFrameAfterMotorcycleFinishJump()
+    public void GroundJumpStillWaitsForANewFrame()
     {
         var point = new PathExecutor.TeapotHurryOnState();
         Assert.False(point.MavuikaJumpSettling(100));
@@ -699,22 +718,23 @@ public class TeapotHurryDistanceTests
         Assert.False(point.MavuikaJumpSettling(1150));
     }
 
-    [Theory]
-    [InlineData(625, 22, 391)] // F007
-    [InlineData(922, 102, 526)] // F002
-    public void OrdinaryGlideCannotRepeatSpaceAfterActualDoubleJump(int duration, int first, int second)
+    [Fact]
+    public void MavuikaGlideRunsDuringBoardingAndAfterFlightWithoutChangingOtherGlideRules()
     {
-        var point = new PathExecutor.TeapotHurryOnState { MavuikaRouteHandled = true };
-        Assert.False(point.BlockOrdinaryGlideJump(1000)); // 已接管但测距未通过，仍可普通滑翔
-        point.MarkMavuikaJump(1000);
-        point.MavuikaTakeoffSent = true;
-        Assert.True(point.BlockOrdinaryGlideJump(1000 + duration + first));
-        Assert.True(point.BlockOrdinaryGlideJump(1000 + duration + second));
-        Assert.False(new PathExecutor.TeapotHurryOnState().BlockOrdinaryGlideJump(3000));
+        var action = new TaskCompletionSource<bool>();
+        var point = new PathExecutor.TeapotHurryOnState { SoloAction = action.Task };
+        Assert.False(point.UseMavuikaGlide);
+        point.PlanMavuikaRouteFlight(51.8, requested: true, owned: true);
+        Assert.True(point.UseMavuikaGlide);
+        point.MavuikaRouteHandled = true;
+        action.SetResult(true);
+        point.MavuikaRouteFlightOwned = false;
+        Assert.True(point.UseMavuikaGlide);
+        Assert.False(new PathExecutor.TeapotHurryOnState().UseMavuikaGlide);
     }
 
     [Fact]
-    public async Task RouteFlightOwnsOrdinarySpaceUntilTheCurrentActionEnds()
+    public async Task RouteFlightCannotTransferItsBackgroundActionToAnotherPoint()
     {
         using var route = new CancellationTokenSource();
         var point = new PathExecutor.TeapotHurryOnState { RelayManaged = true, MavuikaRouteFlightOwned = true };

@@ -10,9 +10,53 @@ namespace BetterGenshinImpact.GameTask.AutoPathing;
 internal enum TeapotFooting { Unknown, OtherRole, Airborne, ActiveSkill, BrakeRequired, Ground, Transition, GroundUncertain, ExitCooldown, Braking, Boardable }
 internal enum TeapotTravelStopStep { Wait, Land, Dismount, Brake, Switch, Ready, Failed }
 
+// 地面骑行与主动跳飞共用同一段白点计时。路点交接不重置，灭灯立即结束。
+internal sealed class MavuikaGroundAirGuard
+{
+    // 只看当前路点，下一点飞行或跨点衔接不能提前关闭保护。
+    internal static bool Applies(Waypoint current) => current.MoveMode != MoveModeEnum.Fly.Code;
+
+    internal static bool HasAirIndicator(Vec3b pixel) =>
+        pixel.Item0 >= 250 && pixel.Item1 >= 250 && pixel.Item2 >= 250;
+
+    private long? _litSince, _landingSince;
+    private long _lastFrame = long.MinValue;
+    internal bool Tracking => _litSince.HasValue;
+    internal bool Landing => _landingSince.HasValue;
+    internal bool LandingExpired(long now) => _landingSince is long started && now - started >= 3000;
+
+    internal void Reset()
+    {
+        _litSince = _landingSince = null;
+        _lastFrame = long.MinValue;
+    }
+
+    internal bool Observe(bool? white, long tick, long now)
+    {
+        if (tick <= _lastFrame || !ContinuousTravelDecisions.FreshArrivalFrame(tick, now)) return false;
+        if (!Landing && Tracking && tick - _lastFrame > 500) _litSince = null;
+        _lastFrame = tick;
+        if (white == false)
+        {
+            _litSince = _landingSince = null;
+            return false;
+        }
+        // 无法识别出战或画面不完整时，不用未知帧补足连续亮灯时间，也不重复发键。
+        if (white == null || Landing)
+        {
+            if (!Landing) _litSince = null;
+            return false;
+        }
+        _litSince ??= tick;
+        if (tick - _litSince.Value < 2000) return false;
+        _landingSince = now;
+        return true;
+    }
+}
+
 internal enum TeapotApproachAction { None, Passed, Brake }
 
-// 每个地面技能路点独立观察。只有真实穿过普通途经点可以结束本点，其余异常只要求制动。
+// 每个地面路点独立观察。只有真实穿过普通途经点可以结束本点，其余异常只要求制动。
 internal sealed class TeapotApproachGuard
 {
     private long _since;
@@ -420,6 +464,15 @@ internal static class TeapotTravelStopDecisions
 
     internal static bool IsWaitOnly(Waypoint point) => IsCombatApproachScript(point) &&
         ((WaypointForTrack)point).CombatScript!.CombatCommands.All(command => command.Method == Method.Wait);
+
+    internal static bool HasPrecisionInput(CombatScript script) => script.CombatCommands.Any(c =>
+        c.Method == Method.Walk || c.Method == Method.W || c.Method == Method.A || c.Method == Method.S ||
+        c.Method == Method.D || c.Method == Method.Click || c.Method == Method.Scroll ||
+        (c.Method == Method.KeyDown || c.Method == Method.KeyUp || c.Method == Method.KeyPress) &&
+        (c.Args == null || c.Args.Any(a => !a.Equals("E", StringComparison.OrdinalIgnoreCase) &&
+            !a.Equals("Q", StringComparison.OrdinalIgnoreCase) && !a.Equals("SPACE", StringComparison.OrdinalIgnoreCase) &&
+            !a.Equals("VK_E", StringComparison.OrdinalIgnoreCase) && !a.Equals("VK_Q", StringComparison.OrdinalIgnoreCase) &&
+            !a.Equals("VK_SPACE", StringComparison.OrdinalIgnoreCase))));
 
     internal static bool RequiresFineFooting(Waypoint waypoint, CombatScript? script = null)
     {
