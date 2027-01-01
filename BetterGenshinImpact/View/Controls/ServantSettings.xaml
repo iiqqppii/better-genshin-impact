@@ -32,6 +32,15 @@
             </StackPanel>
         </DockPanel>
         <StackPanel IsEnabled="{Binding ServantEnabled}">
+            <DockPanel Margin="0,8,0,0">
+                <ui:ToggleSwitch DockPanel.Dock="Right" VerticalAlignment="Center"
+                                 IsChecked="{Binding ServantLogEnabled, Mode=TwoWay}" />
+                <StackPanel>
+                    <ui:TextBlock Text="{i18n:T 仆人特化执行日志}" />
+                    <ui:TextBlock TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                  Text="{i18n:T '记录启动、技能、重击和 check 等操作。关闭后仍会提示脚本和采样异常。'}" />
+                </StackPanel>
+            </DockPanel>
             <DockPanel Margin="0,8,0,0" Visibility="{Binding ServantEnabled, Converter={StaticResource ShowWhenEnabled}}">
                 <ui:ToggleSwitch DockPanel.Dock="Right" Margin="12,0,0,0" VerticalAlignment="Center"
                                  IsChecked="{Binding ServantReuseDetection, Mode=TwoWay}" />
@@ -70,7 +79,7 @@
             </DockPanel>
             <DockPanel Margin="0,8,0,0">
                 <ui:ToggleSwitch DockPanel.Dock="Right" IsChecked="{Binding ServantCollectOpening, Mode=TwoWay}" />
-                <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 开局首个 E 后接重击}" />
+                <ui:TextBlock VerticalAlignment="Center" TextWrapping="Wrap" Text="{i18n:T 开场普攻命中后首个 E 接重击（低契跳过开场）}" />
             </DockPanel>
             <DockPanel Margin="0,8,0,0">
                 <ui:NumberBox Style="{StaticResource ValueBox}" Minimum="0" Maximum="10" SmallChange="0.1"
@@ -93,13 +102,24 @@
             </DockPanel>
             <Expander Margin="0,10,0,0" Header="{i18n:T 仆人动作脚本}" HorizontalContentAlignment="Stretch">
                 <StackPanel Margin="0,6,0,0">
+                    <ui:TextBlock TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                  Text="{i18n:T '以下两套脚本用于需要立即收契的连招。可自由组合下方普攻脚本的动作和 keypress(E)，例如 wait(0.1),keypress(E),wait(0.3),mousedown,wait(0.45),mouseup。应用后下次连招生效，不补按省略的动作，也不叠加默认延迟。'}" />
+                    <DockPanel Margin="0,8,0,0">
+                        <ui:Button DockPanel.Dock="Right" Content="{i18n:T 恢复默认}" Click="ResetProbeSkillCharge" />
+                        <ui:Button DockPanel.Dock="Right" Margin="0,0,6,0" Content="{i18n:T 应用}" Click="ApplyProbeSkillCharge" />
+                        <ui:TextBlock VerticalAlignment="Center" TextWrapping="Wrap" Text="{i18n:T 重击增契触发的 E 接重击}" />
+                    </DockPanel>
+                    <TextBox x:Name="ProbeSkillChargeEditor" Style="{StaticResource ScriptBox}" TextChanged="SkillChargeEdited"
+                             Text="{Binding ProbeSkillChargeEditorText, Mode=OneWay}" />
+                    <ui:TextBlock x:Name="ProbeSkillChargeStatus" TextWrapping="Wrap" Margin="0,4,0,10"
+                                  Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                     <DockPanel>
                         <ui:Button DockPanel.Dock="Right" Content="{i18n:T 恢复默认}" Click="ResetSkillCharge" />
                         <ui:Button DockPanel.Dock="Right" Margin="0,0,6,0" Content="{i18n:T 应用}" Click="ApplySkillCharge" />
-                        <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T E 接重击收契}" />
+                        <ui:TextBlock VerticalAlignment="Center" TextWrapping="Wrap" Text="{i18n:T 普攻减契触发的 E 接重击}" />
                     </DockPanel>
                     <ui:TextBlock TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
-                                  Text="{i18n:T '仅在放 E 后需要立即收契时执行。以 keypress(E) 开始，可多次按 E，再用 mousedown、wait(秒)、mouseup 重击一次。点击应用后，下次连招按脚本执行，不再叠加默认延迟。'}" />
+                                  Text="{i18n:T 开场普攻命中和低契索敌成功也使用这套连招。}" />
                     <TextBox x:Name="SkillChargeEditor" Style="{StaticResource ScriptBox}" TextChanged="SkillChargeEdited"
                              Text="{Binding SkillChargeEditorText, Mode=OneWay}" />
                     <ui:TextBlock x:Name="SkillChargeStatus" TextWrapping="Wrap" Margin="0,4,0,10"
@@ -108,12 +128,12 @@
                                   Text="{i18n:T 以下脚本支持 mousedown、mouseup、wait(秒)、attack(秒)、keydown(w)、keyup(w) 和 w(秒)。方向键可用 WASD，动作以逗号、空格或换行分隔。修改从下一场战斗生效。脚本为空或语法错误时，单独回退为默认动作并记录日志。}" />
                     <DockPanel Margin="0,10,0,0">
                         <ui:Button DockPanel.Dock="Right" Content="{i18n:T 恢复默认}" Click="ResetOpening" />
-                        <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 开场普攻（每场一次）}" />
+                        <ui:TextBlock VerticalAlignment="Center" TextWrapping="Wrap" Text="{i18n:T 开场普攻（每场一次，低契时跳过）}" />
                     </DockPanel>
                     <TextBox Style="{StaticResource ScriptBox}" Text="{Binding ServantOpening, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                     <DockPanel Margin="0,10,0,0">
                         <ui:Button DockPanel.Dock="Right" Content="{i18n:T 恢复默认}" Click="ResetNormal" />
-                        <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 主循环普攻单元}" />
+                        <ui:TextBlock VerticalAlignment="Center" TextWrapping="Wrap" Text="{i18n:T 主循环普攻单元（每两次普攻检查 E 和收契）}" />
                     </DockPanel>
                     <TextBox Style="{StaticResource ScriptBox}" Text="{Binding ServantNormal, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                     <DockPanel Margin="0,10,0,0">

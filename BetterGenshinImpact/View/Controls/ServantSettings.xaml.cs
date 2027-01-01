@@ -13,34 +13,40 @@ public partial class ServantSettings : UserControl
 
     private void SkillChargeEdited(object sender, TextChangedEventArgs e)
     {
-        if (SkillChargeStatus == null || DataContext is not AutoFightConfig config) return;
-        SkillChargeStatus.Text = SkillChargeEditor.Text.ReplaceLineEndings() == config.SkillChargeEditorText.ReplaceLineEndings()
+        if (sender is not TextBox editor || DataContext is not AutoFightConfig config) return;
+        bool probe = editor == ProbeSkillChargeEditor;
+        var status = probe ? ProbeSkillChargeStatus : SkillChargeStatus;
+        if (status == null) return;
+        var applied = probe ? config.ProbeSkillChargeEditorText : config.SkillChargeEditorText;
+        status.Text = editor.Text.ReplaceLineEndings() == applied.ReplaceLineEndings()
             ? "" : I18nService.Instance.Translate("修改尚未应用，当前仍使用原动作。");
     }
 
-    private void ApplySkillCharge(object sender, RoutedEventArgs e)
+    private void ApplyProbeSkillCharge(object sender, RoutedEventArgs e) => UpdateSkillCharge(true, false);
+    private void ResetProbeSkillCharge(object sender, RoutedEventArgs e) => UpdateSkillCharge(true, true);
+    private void ApplySkillCharge(object sender, RoutedEventArgs e) => UpdateSkillCharge(false, false);
+    private void ResetSkillCharge(object sender, RoutedEventArgs e) => UpdateSkillCharge(false, true);
+
+    private void UpdateSkillCharge(bool probe, bool reset)
     {
         if (DataContext is not AutoFightConfig config) return;
-        string script = SkillChargeEditor.Text.Trim();
+        var editor = probe ? ProbeSkillChargeEditor : SkillChargeEditor;
+        var status = probe ? ProbeSkillChargeStatus : SkillChargeStatus;
+        string script = reset ? "" : editor.Text.Trim();
         try
         {
-            ServantScript.ParseSkillCharge(script);
+            if (!reset) ServantScript.ParseSkillCharge(script);
         }
         catch (FormatException ex)
         {
-            SkillChargeStatus.Text = I18nService.Instance.Translate("脚本无效，保留原动作。") + ex.Message;
+            status.Text = I18nService.Instance.Translate("脚本无效，保留原动作。") + ex.Message;
             return;
         }
-        config.ServantSkillCharge = script;
-        SkillChargeStatus.Text = I18nService.Instance.Translate("已应用，从下一次 E 接重击生效。");
-    }
-
-    private void ResetSkillCharge(object sender, RoutedEventArgs e)
-    {
-        if (DataContext is not AutoFightConfig config) return;
-        config.ServantSkillCharge = "";
-        SkillChargeEditor.GetBindingExpression(TextBox.TextProperty)?.UpdateTarget();
-        SkillChargeStatus.Text = I18nService.Instance.Translate("已恢复默认连招，使用上方的重击间隔。");
+        if (probe) config.ServantProbeSkillCharge = script;
+        else config.ServantSkillCharge = script;
+        editor.GetBindingExpression(TextBox.TextProperty)?.UpdateTarget();
+        status.Text = I18nService.Instance.Translate(reset
+            ? "已恢复默认连招，使用上方的重击间隔。" : "已应用，从下一次对应连招生效。");
     }
 
     private void ResetOpening(object sender, RoutedEventArgs e)

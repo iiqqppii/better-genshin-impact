@@ -72,18 +72,52 @@ public sealed class ServantConfigStoreTests : IDisposable
     }
 
     [Fact]
+    public void OldSkillChargeIsCopiedOnceAndResettingOnlyOneComboSurvivesReload()
+    {
+        Directory.CreateDirectory(Path.Combine(_root, "Servant"));
+        File.WriteAllText(Path.Combine(_root, "Servant", "global.json"),
+            """{"servantSkillCharge":"keypress(E),mousedown,wait(0.4),mouseup"}""");
+        var current = new AutoFightConfig();
+        _store.Load(_root, current);
+        var options = current.CreateServantOptions(Assert.Fail);
+        Assert.True(current.ServantLogEnabled);
+        Assert.NotNull(options.SkillCharge!());
+        Assert.Equal(options.SkillCharge(), options.ProbeSkillCharge!());
+        current.ServantSkillCharge = "w(0.1),keypress(E),mousedown,wait(0.5),mouseup";
+        Assert.Equal(400, options.ProbeSkillCharge()!.Sum(s => s.Duration));
+        current.ServantProbeSkillCharge = "";
+        current.ServantLogEnabled = false;
+        _store.Save(_root, _store.Snapshot(current));
+
+        var loaded = new AutoFightConfig();
+        _store.Load(_root, loaded);
+        var restored = loaded.CreateServantOptions(Assert.Fail);
+        Assert.Null(restored.ProbeSkillCharge!());
+        Assert.Equal(ServantScript.DefaultSkillCharge(600), loaded.ProbeSkillChargeEditorText);
+        Assert.Equal(600, restored.SkillCharge!()!.Sum(s => s.Duration));
+        Assert.False(loaded.ServantLogEnabled);
+        Assert.DoesNotContain("servant", JsonSerializer.Serialize(loaded, _store.MainOptions), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void SkillChargeScriptsStayInSeparateServantFilesAndReloadAsActions()
     {
         var config = new AutoFightConfig { ServantSkillCharge = "keypress(E),mousedown,wait(0.4),mouseup" };
         _store.Save(_root, _store.Snapshot(config));
         config.ServantSkillCharge = "keypress(E),wait(0.2),mousedown,wait(0.5),mouseup";
+        config.ServantProbeSkillCharge = "wait(0.1),keypress(E),mousedown,wait(0.2),mouseup";
+        config.ServantLogEnabled = false;
         _store.Save(_root, _store.Snapshot(config), "组 A");
         Assert.DoesNotContain("skillCharge", JsonSerializer.Serialize(config, _store.MainOptions), StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("editorText", _store.Snapshot(config), StringComparison.OrdinalIgnoreCase);
         var loaded = new AutoFightConfig();
         _store.Load(_root, loaded);
         Assert.Equal(400, loaded.CreateServantOptions(Assert.Fail).SkillCharge!()!.Sum(s => s.Duration));
+        Assert.True(loaded.ServantLogEnabled);
+        Assert.Null(loaded.CreateServantOptions(Assert.Fail).ProbeSkillCharge!());
         _store.Load(_root, loaded, "组 A");
+        Assert.False(loaded.ServantLogEnabled);
+        Assert.Equal(300, loaded.CreateServantOptions(Assert.Fail).ProbeSkillCharge!()!.Sum(s => s.Duration));
         Assert.Equal(config.ServantSkillCharge, loaded.SkillChargeEditorText);
         Assert.Equal(700, loaded.CreateServantOptions(Assert.Fail).SkillCharge!()!.Sum(s => s.Duration));
     }

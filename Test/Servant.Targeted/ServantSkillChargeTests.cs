@@ -63,7 +63,8 @@ public sealed class ServantSkillChargeTests
     {
         Open();
         Tick(410);
-        _config.ServantSkillCharge = Short;
+        _config.ServantSkillCharge = "d(0.1)," + Short;
+        _config.ServantProbeSkillCharge = Short;
         Tick(530);
         Tick(700);
         Tick(1100, 180, 2);
@@ -74,10 +75,9 @@ public sealed class ServantSkillChargeTests
         Tick(2000, 10, 2, SkillCdState.Ready);
         Assert.Equal(Phase.Probe, _combat.Current);
         Tick(2010, 35, 3, weapon: 2010);
-        Assert.Equal(Phase.Skill, _combat.Current);
-        Tick(2020, 35, 3);
+        Assert.Equal(Phase.Collect, _combat.Current);
         Assert.Equal(new[] { (Button.Skill, Stroke.Press), (Button.Attack, Stroke.Down) }, _sent);
-        Tick(2520, 180, 4);
+        Tick(2510, 180, 4);
         Assert.Equal((Button.Attack, Stroke.Up), _sent.Last());
         Assert.Equal(Phase.Main, _combat.Current);
     }
@@ -133,6 +133,50 @@ public sealed class ServantSkillChargeTests
         Tick(1300);
         Tick(1310);
         Assert.DoesNotContain(_sent, key => key.Item1 is Button.Skill or Button.Attack);
+    }
+
+    [Fact]
+    public void PrefixDoesNotConfirmSkillOrStartCollectionBeforeRealKeyPresses()
+    {
+        _config.ServantSkillCharge = "wait(0.1),w(0.1),mousedown,wait(0.05),mouseup,wait(0.05)," +
+                                      "keypress (e ),wait(0.1),mousedown,wait(0.4),mouseup";
+        Open();
+        Tick(410);
+        Assert.Empty(_sent);
+        Tick(510, skill: SkillCdState.Cooldown);
+        Tick(610, skill: SkillCdState.Cooldown);
+        Tick(660, skill: SkillCdState.Cooldown);
+        Assert.Equal(new[] { (Button.W, Stroke.Down), (Button.W, Stroke.Up),
+            (Button.Attack, Stroke.Down), (Button.Attack, Stroke.Up) }, _sent);
+        Assert.Null(_combat.SkillConfirmedAt);
+        Assert.Empty(_log);
+        Tick(710);
+        Assert.Equal((Button.Skill, Stroke.Press), _sent.Last());
+        Tick(750, skill: SkillCdState.Cooldown);
+        Assert.Null(_combat.SkillConfirmedAt);
+        Tick(810, skill: SkillCdState.Cooldown);
+        Assert.Equal(810, _combat.SkillConfirmedAt);
+        Assert.Equal((Button.Attack, Stroke.Down), _sent.Last());
+        Assert.Single(_log, line => line.StartsWith("开始重击"));
+        Tick(1210, 180, 2);
+        Assert.Equal(Phase.Main, _combat.Current);
+        Assert.False(_combat.Pending);
+    }
+
+    [Fact]
+    public void DisablingExecutionLogDoesNotChangeKeysAndCanBeReversedDuringCombat()
+    {
+        Open();
+        Assert.True(_combat.LogEnabled);
+        _config.ServantLogEnabled = false;
+        Tick(410);
+        Tick(530);
+        Assert.Equal(2, _sent.Count(k => k == (Button.Skill, Stroke.Press)));
+        Assert.Empty(_log);
+        _config.ServantLogEnabled = true;
+        Tick(700);
+        Assert.Equal((Button.Attack, Stroke.Down), _sent.Last());
+        Assert.StartsWith("开始重击", Assert.Single(_log));
     }
 
     [Fact]
@@ -214,12 +258,48 @@ public sealed class ServantSkillChargeTests
 
     [Theory]
     [InlineData("mousedown,wait(0.5),mouseup")]
-    [InlineData("keypress(Q),mousedown,wait(0.5),mouseup")]
+    [InlineData("wait(0.1),mousedown,keypress(E),wait(0.5),mouseup")]
+    [InlineData("attack(0.1),keypress(E),wait(0.5)")]
     [InlineData("keypress(E),wait(0.1),mousedown,mouseup")]
-    [InlineData("keypress(E),mousedown,wait(0.5)")]
     [InlineData("keypress(E),attack(1)")]
     [InlineData(Short + ",keypress(E)")]
     [InlineData(Short + ",mousedown,wait(0.5),mouseup")]
+    [InlineData("keypress(E)")]
+    [InlineData("wait(0.1)")]
+    public void CustomScriptsRunExactlyAsEntered(string script)
+    {
+        _config.ServantSkillCharge = script;
+        Open();
+        for (int t = 410; t <= 1410 && _combat.Current != Phase.Main; t += 10)
+            Tick(t, t < 500 ? 35 : 180, t < 500 ? 1 : 2);
+        var input = ServantScript.ParseSkillCharge(script).Where(s => s.Stroke != Stroke.Wait);
+        Assert.Equal(input.Select(s => (s.Button, s.Stroke)), _sent);
+        Assert.Equal(Phase.Main, _combat.Current);
+    }
+
+    [Theory]
+    [InlineData("keypress(E)", 1)]
+    [InlineData("wait(0.1)", 0)]
+    [InlineData("mousedown,wait(0.1),mouseup", 0)]
+    public void OmittedInputsDoNotCauseAutomaticCollectionOrRetry(string script, int presses)
+    {
+        _config.ServantSkillCharge = script;
+        Open();
+        Tick(410);
+        Tick(510, skill: SkillCdState.Cooldown);
+        Tick(520, skill: SkillCdState.Cooldown);
+        Assert.Equal(Phase.Normal, _combat.Current);
+        Assert.Equal(presses, _sent.Count(k => k.Item1 == Button.Skill));
+        Assert.Equal(script.StartsWith("mousedown") ? 1 : 0, _sent.Count(k => k == (Button.Attack, Stroke.Down)));
+        Assert.Equal(presses == 1, _combat.Pending);
+    }
+
+    [Theory]
+    [InlineData("keypress(Q),mousedown,wait(0.5),mouseup")]
+    [InlineData("keypress(E),mousedown,wait(0.5)")]
+    [InlineData("keydown(w),keypress(E),wait(0.3)")]
+    [InlineData("wait(-1),keypress(E)")]
+    [InlineData("keyup(d),keypress(E)")]
     public void InvalidSavedCombosFallBackWithoutChangingOtherScripts(string script)
     {
         Assert.Throws<FormatException>(() => ServantScript.ParseSkillCharge(script));

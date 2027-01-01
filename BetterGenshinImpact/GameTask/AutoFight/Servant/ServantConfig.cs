@@ -5,17 +5,37 @@ using CommunityToolkit.Mvvm.ComponentModel;
 
 namespace BetterGenshinImpact.GameTask.AutoFight;
 
-public partial class AutoFightConfig
+public partial class AutoFightConfig : IJsonOnDeserialized
 {
     [ObservableProperty] private bool _servantEnabled;
+    [ObservableProperty] private bool _servantLogEnabled = true;
     [ObservableProperty] private bool _servantReuseDetection;
     [ObservableProperty] private bool _servantCheckActiveAvatar = true;
     [ObservableProperty] private bool _servantCollectOpening;
     [ObservableProperty] private int _servantCollectBelow = 60;
-    [ObservableProperty, NotifyPropertyChangedFor(nameof(SkillChargeEditorText))]
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(SkillChargeEditorText), nameof(ProbeSkillChargeEditorText))]
     private double _servantChargeDelay = 0.6;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(SkillChargeEditorText))]
     private string _servantSkillCharge = "";
+    private string? _servantProbeSkillCharge;
+
+    // 仅缺少新字段的旧配置需要复制一次。显式保存的空串表示单独恢复了默认动作。
+    public string ServantProbeSkillCharge
+    {
+        get => _servantProbeSkillCharge ?? "";
+        set
+        {
+            if (!SetProperty(ref _servantProbeSkillCharge, value)) return;
+            _probeSkillCharge.Set(value);
+            OnPropertyChanged(nameof(ProbeSkillChargeEditorText));
+        }
+    }
+
+    void IJsonOnDeserialized.OnDeserialized()
+    {
+        if (_servantProbeSkillCharge == null) ServantProbeSkillCharge = ServantSkillCharge;
+    }
+
     [ObservableProperty] private double _servantCooldownForBurst = 5;
     [ObservableProperty] private double _servantBeforeCheck = 0.4;
     [ObservableProperty] private int _servantSkipCheckMaxVotes;
@@ -31,27 +51,39 @@ public partial class AutoFightConfig
     public string SkillChargeEditorText => string.IsNullOrWhiteSpace(ServantSkillCharge)
         ? ServantScript.DefaultSkillCharge(ChargeDelayMs) : ServantSkillCharge;
 
-    private volatile Step[]? _skillChargeSteps;
-    private string? _skillChargeError;
+    [JsonIgnore]
+    public string ProbeSkillChargeEditorText => string.IsNullOrWhiteSpace(ServantProbeSkillCharge)
+        ? ServantScript.DefaultSkillCharge(ChargeDelayMs) : ServantProbeSkillCharge;
 
-    partial void OnServantSkillChargeChanged(string value)
-    {
-        _skillChargeError = null;
-        try
-        {
-            _skillChargeSteps = string.IsNullOrWhiteSpace(value) ? null : ServantScript.ParseSkillCharge(value);
-        }
-        catch (FormatException ex)
-        {
-            _skillChargeError = ex.Message;
-            _skillChargeSteps = null;
-        }
-    }
+    private readonly SkillChargeScript _normalSkillCharge = new();
+    private readonly SkillChargeScript _probeSkillCharge = new();
 
-    private Func<Step[]?> SkillChargeSource(Action<string> warn)
+    partial void OnServantSkillChargeChanged(string value) => _normalSkillCharge.Set(value);
+
+    private sealed class SkillChargeScript
     {
-        if (_skillChargeError != null) warn($"仆人 E 接重击脚本无效，使用默认动作（{_skillChargeError}）");
-        return () => _skillChargeSteps;
+        private volatile Step[]? _steps;
+        private string? _error;
+
+        public void Set(string value)
+        {
+            _error = null;
+            try
+            {
+                _steps = string.IsNullOrWhiteSpace(value) ? null : ServantScript.ParseSkillCharge(value);
+            }
+            catch (FormatException ex)
+            {
+                _error = ex.Message;
+                _steps = null;
+            }
+        }
+
+        public Func<Step[]?> Source(string trigger, Action<string> warn)
+        {
+            if (_error != null) warn($"仆人{trigger}的 E 接重击脚本无效，使用默认动作（{_error}）");
+            return () => _steps;
+        }
     }
 
     internal ServantOptions CreateServantOptions(Action<string> warn) => new(
@@ -63,5 +95,6 @@ public partial class AutoFightConfig
         (int)Math.Round(Math.Clamp(ServantBeforeCheck, 0, 10) * 1000),
         Math.Clamp(ServantTurnDegrees, 1, 180), ServantCheckActiveAvatar,
         ChargeDelayMs, Math.Clamp(ServantSkipCheckMaxVotes, 0, 4), ServantEnabled && ServantReuseDetection,
-        SkillChargeSource(warn));
+        _normalSkillCharge.Source("普攻减契", warn), _probeSkillCharge.Source("重击增契", warn),
+        () => ServantLogEnabled);
 }

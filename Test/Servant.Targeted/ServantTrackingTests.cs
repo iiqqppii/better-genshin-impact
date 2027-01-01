@@ -121,7 +121,7 @@ public class ServantTrackingTests
     public void ProbeSearchAndHighAttackDoNotUseNormalWindow(double bond)
     {
         var run = new Run("w(2)") { Skill = SkillCdState.Ready };
-        Assert.Equal(Checkpoint.OpeningComplete, run.Advance(110, bond));
+        Assert.Equal(bond == 29 ? Checkpoint.None : Checkpoint.OpeningComplete, run.Advance(110, bond));
         Assert.Equal(Checkpoint.Miss, run.Advance(5000, bond));
         run.Skill = SkillCdState.Cooldown;
         Assert.Equal(Checkpoint.None, run.Advance(1500, bond));

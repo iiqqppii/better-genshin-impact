@@ -43,22 +43,7 @@ internal static class ServantScript
         return $"keypress(E),wait(0.1),keypress(E),wait(0.1),keypress(E),{remaining}\n{Charge}";
     }
 
-    public static Step[] ParseSkillCharge(string script)
-    {
-        var steps = Parse(script, allowSkill: true);
-        if (steps[0].Button != Button.Skill)
-            throw new FormatException("请以 keypress(E) 开始");
-        int down = Array.FindIndex(steps, s => s is { Button: Button.Attack, Stroke: Stroke.Down });
-        if (down < 0) throw new FormatException("请用 mousedown、wait(秒)、mouseup 设置重击");
-        int up = Array.FindIndex(steps, down, s => s is { Button: Button.Attack, Stroke: Stroke.Up });
-        if (!steps[down..up].Any(s => s.Stroke == Stroke.Wait))
-            throw new FormatException("按下和松开鼠标之间需要等待");
-        if (Array.Exists(steps, s => s is { Button: Button.Attack, Stroke: Stroke.Press }) ||
-            Array.FindIndex(steps, down + 1, s => s.Button == Button.Skill ||
-                s is { Button: Button.Attack, Stroke: Stroke.Down }) >= 0)
-            throw new FormatException("可连续按多次 E，然后接一次重击");
-        return steps;
-    }
+    public static Step[] ParseSkillCharge(string script) => Parse(script, allowSkill: true);
 
     public static Step[] Parse(string script) => Parse(script, allowSkill: false);
 
@@ -66,6 +51,8 @@ internal static class ServantScript
     {
         var steps = new List<Step>();
         var held = new HashSet<Button>();
+        if (allowSkill)
+            script = Regex.Replace(script, @"\bkeypress\s*\(\s*e\s*\)", "keypress(e)", RegexOptions.IgnoreCase);
         foreach (var token in Regex.Split(script.Trim().ToLowerInvariant(), @"[,，\s]+"))
         {
             if (allowSkill && token == "keypress(e)")
@@ -110,8 +97,9 @@ internal static class ServantScript
             }
         }
 
-        if (held.Count != 0 || !steps.Any(s => s.Stroke == Stroke.Wait))
-            throw new FormatException("按键未配对或动作缺少时长");
+        if (held.Count != 0) throw new FormatException("按键未配对");
+        if (!allowSkill && !steps.Any(s => s.Stroke == Stroke.Wait))
+            throw new FormatException("动作缺少时长");
         return steps.ToArray();
     }
 
@@ -122,4 +110,5 @@ internal static class ServantScript
 internal sealed record ServantOptions(Step[] Opening, Step[] Normal, Step[] Search,
     bool CollectOpening, int CollectBelow, double CooldownForBurst, int BeforeCheckMs, int TurnDegrees,
     bool CheckActiveAvatar = true, int ChargeDelayMs = 600, int SkipCheckMaxVotes = 0,
-    bool ReuseDetection = false, Func<Step[]?>? SkillCharge = null);
+    bool ReuseDetection = false, Func<Step[]?>? SkillCharge = null,
+    Func<Step[]?>? ProbeSkillCharge = null, Func<bool>? LogEnabled = null);

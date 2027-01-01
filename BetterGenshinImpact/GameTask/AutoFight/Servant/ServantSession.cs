@@ -91,8 +91,9 @@ internal sealed class ServantSession : IDisposable
         var votes = _votes.CountAt(Environment.TickCount64);
         if (!_checksDue.TrySkip(_checkpoint, votes, _skipCheckMaxVotes)) return false;
         _returned = false;
-        Logger.LogInformation("仆人特化 跳过 check（{Reason}，结束票数 {Votes} ≤ {Limit}）",
-            ServantCheckGate.Describe(_checkpoint, _checkFrom), votes, _skipCheckMaxVotes);
+        if (_combat.LogEnabled)
+            Logger.LogInformation("仆人特化 跳过 check（{Reason}，结束票数 {Votes} ≤ {Limit}）",
+                ServantCheckGate.Describe(_checkpoint, _checkFrom), votes, _skipCheckMaxVotes);
         return true;
     }
 
@@ -115,7 +116,7 @@ internal sealed class ServantSession : IDisposable
         long start = Environment.TickCount64;
         if (_worker == null)
         {
-            Logger.LogInformation("仆人特化已启动，开始检测生命之契");
+            if (_combat.LogEnabled) Logger.LogInformation("仆人特化已启动，开始检测生命之契");
             _worker = _monitor.StartAsync(_reuseDetection, _stop.Token);
         }
         try
@@ -143,7 +144,7 @@ internal sealed class ServantSession : IDisposable
                     if (Stopped || _returned || AutoFightTask.IsReturningToFightPoint) return;
                     var frame = _monitor.Latest;
                     if (frame?.Time <= start) frame = null;
-                    ReportWaiting(now, frame);
+                    if (_combat.LogEnabled) ReportWaiting(now, frame);
                     var previous = _combat.Current;
                     _checkpoint = _combat.Tick(now, frame);
                     _monitor.Fast = _combat.FastSampling;
@@ -152,8 +153,9 @@ internal sealed class ServantSession : IDisposable
                     if (previous != _combat.Current)
                     {
                         if (_combat.Current == Phase.Recover) _monitor.Invalidate();
-                        Logger.LogDebug("仆人 {From} → {To}，契量 {Bond:F1}%，武器窗口可用 {Available}",
-                            previous, _combat.Current, frame?.Bond, _combat.WeaponAvailable(now));
+                        if (_combat.LogEnabled)
+                            Logger.LogDebug("仆人 {From} → {To}，契量 {Bond:F1}%，武器窗口可用 {Available}",
+                                previous, _combat.Current, frame?.Bond, _combat.WeaponAvailable(now));
                     }
                     if (_checkpoint != Checkpoint.None)
                     {
@@ -202,7 +204,8 @@ internal sealed class ServantSession : IDisposable
             {
                 _returned = false;
                 _checksDue.Started(Environment.TickCount64);
-                Logger.LogInformation("仆人特化 执行 check（{Reason}）", ServantCheckGate.Describe(_checkpoint, _checkFrom));
+                if (_combat.LogEnabled)
+                    Logger.LogInformation("仆人特化 执行 check（{Reason}）", ServantCheckGate.Describe(_checkpoint, _checkFrom));
                 return true;
             }
             await Task.Delay(15, _stop.Token);

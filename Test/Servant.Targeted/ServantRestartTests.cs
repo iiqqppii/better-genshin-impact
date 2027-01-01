@@ -35,6 +35,12 @@ public class ServantRestartTests
                 return combat.Tick(now, tracker.Observe(now, value, false,
                     SkillCdState.Cooldown, BurstReadyState.Ready, 12));
             }
+            if (bond == 0)
+            {
+                Assert.Equal(Checkpoint.None, Tick(bond));
+                Assert.Equal((Button.Burst, Stroke.Press), Assert.Single(keys));
+                continue;
+            }
             Checkpoint result = Checkpoint.None;
             while (now < 2000 && result == Checkpoint.None) result = Tick(bond);
             Assert.Equal(Checkpoint.OpeningComplete, result);
