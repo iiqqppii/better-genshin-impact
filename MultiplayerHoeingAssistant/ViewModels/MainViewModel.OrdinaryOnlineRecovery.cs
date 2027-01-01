@@ -72,7 +72,9 @@ public partial class MainViewModel
 
     private bool OrdinaryTargetMatches(OrdinaryPendingOnlineIntent pending)
         => pending.Origin.Target == OrdinaryOnlineTarget()
-            && string.Equals(pending.Origin.BgiDirectory, ResolveConfiguredBgiDirectory(), StringComparison.OrdinalIgnoreCase);
+            && string.Equals(pending.Origin.BgiDirectory, ResolveConfiguredBgiDirectory(), StringComparison.OrdinalIgnoreCase)
+            && (pending.Origin.RoomSwitchBgiPath is not { } path
+                || string.Equals(path, _config?.BgiPath, StringComparison.OrdinalIgnoreCase));
 
     private bool OrdinaryOnlineMayProceed(OrdinaryPendingOnlineIntent pending)
         => !_disposing && CanEditConfiguration && !RoomSwitchBlocksRoomOperations && !RoomSwitchHasPendingRequest
@@ -90,6 +92,13 @@ public partial class MainViewModel
         bool allowFirstLiveRegistration, CancellationToken ct)
     {
         if (!OrdinaryOnlineMayProceed(pending)) return OrdinaryOnlineStopDecision.Unknown;
+        // 切房候场与开批都使用原登记的停止核验，等待队友时不提前拉起 BGI。
+        if (_intentLifecycle.GetRoomChainOrigin(pending.Generation) is { OrdinarySwitch: not null, Registration: not null } chain)
+        {
+            var check = await CheckRoomOnlineContinuationAsync(pending.Generation, chain);
+            if (!OrdinaryOnlineMayProceed(pending) || check.Pending || check.Fresh) return OrdinaryOnlineStopDecision.Unknown;
+            return check.Epoch is null ? OrdinaryOnlineStopDecision.Stopped : OrdinaryOnlineStopDecision.Current;
+        }
         if (pending.Origin.WorkflowRunId is { } flow)
         {
             var authorized = TaskCenterHost.ReadFlowRoomDependency(flow);
@@ -125,8 +134,7 @@ public partial class MainViewModel
     private async Task WithdrawOrdinaryAsync(OrdinaryPendingOnlineIntent pending, SignalRClient client, string connection,
         string reason)
     {
-        if (!_intentLifecycle.IsOrdinaryPendingCurrent(pending)) return;
-        _intentLifecycle.WithdrawOrdinaryPending(pending);
+        if (!_intentLifecycle.WithdrawOrdinaryPending(pending, onlyWhileWaiting: true)) return;
         ObserveOrdinaryIssue(reason);
         if (pending.DispatchConnection != null && ReferenceEquals(client, _signalRClient) && client.IsControlRoomReady
             && client.DesktopControlContext == connection && OrdinaryTargetMatches(pending)
@@ -306,7 +314,7 @@ public partial class MainViewModel
         {
             if (!_disposing && !OrdinaryTargetMatches(pending))
             {
-                _intentLifecycle.WithdrawOrdinaryPending(pending);
+                _intentLifecycle.WithdrawOrdinaryPending(pending, onlyWhileWaiting: true);
                 return false;
             }
             if (!OrdinaryOnlineMayProceed(pending) || resetStillCurrent?.Invoke() == false
@@ -330,12 +338,17 @@ public partial class MainViewModel
             var ct = budget.Token;
             var access = await client.ReadPurchaseRoomAccessAsync(ct);
             if (!Current() || !access.Joined) return false;
+            if (pending.Origin.RoomSwitchBgiPath != null && string.IsNullOrWhiteSpace(access.RoomInstanceId))
+            {
+                ObserveOrdinaryIssue("原切房上线的房间实例暂不可核对，保留原请求");
+                return false;
+            }
             if (pending.RoomInstanceId != null && access.RoomInstanceId != pending.RoomInstanceId)
             {
                 // The same number can name a replacement registration. It cannot
                 // receive this old request or its withdrawal.
-                _intentLifecycle.WithdrawOrdinaryPending(pending);
-                ObserveOrdinaryIssue("原控制房间已被替换，未恢复旧上线请求");
+                if (_intentLifecycle.WithdrawOrdinaryPending(pending, onlyWhileWaiting: true))
+                    ObserveOrdinaryIssue("原控制房间已被替换，未恢复旧上线请求");
                 return false;
             }
             if (pending.DispatchConnection != null && pending.RoomInstanceId == null && pending.DispatchConnection != connection)
@@ -428,10 +441,16 @@ public partial class MainViewModel
                     ObserveOrdinaryIssue("尚未派发的本机编号与服务端历史登记冲突，未借用旧批次或生成另一编号");
                     return false;
                 }
+                if (pending.Origin.RoomSwitchBgiPath != null && pending.Phase == OrdinaryOnlinePhase.WaitingDispatch
+                    && (serverState != "not_seen" || string.IsNullOrWhiteSpace(serverEpoch)))
+                {
+                    ObserveOrdinaryIssue("切房首报前未核实原服务端收据，保留原编号等待重试");
+                    return false;
+                }
                 if (serverState is "withdrawn" or "superseded")
                 {
-                    _intentLifecycle.WithdrawOrdinaryPending(pending);
-                    _intentLifecycle.NoteOrdinaryWithdrawalConfirmed(pending);
+                    if (_intentLifecycle.WithdrawOrdinaryPending(pending, onlyWhileWaiting: true))
+                        _intentLifecycle.NoteOrdinaryWithdrawalConfirmed(pending);
                     return false;
                 }
                 if (serverState == "consumed")
@@ -446,7 +465,30 @@ public partial class MainViewModel
                     return true;
                 }
                 stableReplay = pending.HasOriginalServerReplayProof(serverState, serverEpoch);
-                if (pending.Phase == OrdinaryOnlinePhase.Registered && pending.DispatchConnection == connection
+                if (pending.Origin.RoomSwitchBgiPath != null && pending.DispatchConnection != null)
+                {
+                    // 旧回执只能证明曾经登记。换连接或漏收过期通知后，只有原服务端仍认这份待办、
+                    // 且本执行端在原房间没有有效报名或未结批次，才能补报原号。
+                    if (!stableReplay || serverState != "pending" && pending.Phase == OrdinaryOnlinePhase.Registered)
+                    {
+                        ObserveOrdinaryIssue("原切房上线登记暂未确认，等待原房间回执");
+                        return false;
+                    }
+                    if (access.Busy)
+                    {
+                        // 正常等人时不重复记账，否则每轮心跳都会重置命令防抖时间。
+                        if (serverState != "pending") return false;
+                        if (_intentLifecycle.IsReportConfirmed(pending.Generation)) return true;
+                        if (!_intentLifecycle.RestoreOrdinaryIntent(pending)) return false;
+                        _intentLifecycle.NoteReportDelivered(pending.Generation);
+                        return true;
+                    }
+                    if (_config is not { } config) return false;
+                    var snapshot = await client.ReadConfirmedRoomSnapshotAsync(config.PlayerUid, config.ClientInstanceId, ct);
+                    if (!Current() || snapshot?.Players?.SingleOrDefault(p => p.Online && p.PlayerUid == config.PlayerUid)
+                        is not { OnlineReady: false }) return false;
+                }
+                else if (pending.Phase == OrdinaryOnlinePhase.Registered && pending.DispatchConnection == connection
                     && !_intentLifecycle.IsOrdinaryRestored(pending) && _intentLifecycle.PendingOnlineReportGen == 0)
                     return true;
             }

@@ -39,7 +39,11 @@ public partial class MainViewModel
     private WorkflowOnlineOrigin? _workflowOnlineOrigin;
     private sealed record BgiRoomSignal(string Id, string RunId, string Kind, string? Target, long StopVersion,
         string? JobId, string? SubmissionKey, string? WorkflowRunId, BgiEpoch? Epoch, DateTime ReceivedAt, string? OrchestrationId = null,
-        DeferredTailSwitch? Tail = null);
+        DeferredTailSwitch? Tail = null)
+    {
+        // 用收件时刻而非补报时刻比较服务端停止命令。
+        internal long ReceivedTimestamp { get; } = System.Diagnostics.Stopwatch.GetTimestamp();
+    }
     private sealed record DeferredTailSwitch(Task<bool> Release, string BatchId, string Source, string TargetProfile, long StopGeneration);
 
     private static string DescribeRoomSignal(BgiRoomSignal signal)
@@ -314,7 +318,12 @@ public partial class MainViewModel
             long? tailStopGeneration = null)
         {
             var origin = new OnlineIntentLifecycle.RoomChainOrigin(room, process, signal.StopVersion, verify, token)
-                { TailStopGeneration = tailStopGeneration };
+            {
+                TailStopGeneration = tailStopGeneration,
+                // 末步仍由原批次清理放行，单独上线和编排后继也保留各自的授权路径。
+                OrdinarySwitch = signal.Kind == "switchOnline" && tailStopGeneration is null
+                    ? (signal.ReceivedAt, signal.ReceivedTimestamp) : null
+            };
             _roomOnlineLogs.Add(origin, new() { RequestId = signal.Id });
             return origin;
         }
@@ -527,20 +536,43 @@ public partial class MainViewModel
             return (null, null, true, false);
         }
         if (!peer.HasCapability("execution.manualStopFence.v1"))
-            return Fresh("当前 BGI 不支持手动停止状态查询");
+        {
+            if (origin.PendingRegistration is null) return Fresh("当前 BGI 不支持手动停止状态查询");
+            LogCheck("当前 BGI 无法核对原上线的停止记录，保留登记并继续等待");
+            return (null, null, true, false);
+        }
         try
         {
             using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(4));
-            var stop = await peer.ReadStateContinuationStopVersionAsync(epoch, budget.Token);
+            var fence = await peer.ReadStateContinuationStopFenceAsync(epoch, budget.Token);
             if (Settle() is { } changed) return changed;
-            if (stop is null || GetAssistantRoomIdentity() is null || !ReferenceEquals(peer, GetBoundTaskCenterClient())
+            if (fence is null || GetAssistantRoomIdentity() is null || !ReferenceEquals(peer, GetBoundTaskCenterClient())
                 || !CoordinatedBatchLoop.SameEpoch(epoch, peer.ServerEpoch))
             {
                 LogCheck("当前连接或停止状态暂未确认，保留上线登记并继续等待");
                 return (null, null, true, false);
             }
+            var stop = fence.Version;
             var expectedStop = sameProcess ? origin.StopVersion : 0L;
-            if (stop != expectedStop)
+            // 新进程的版本从零开始，不能据此忽略原请求之后、重启之前的 F11。
+            if (origin.PendingRegistration is not null)
+            {
+                if (_intentLifecycle.ReadOrdinaryPending(generation) is not { Origin.RoomSwitchBgiPath: not null } pending)
+                    return (null, null, true, false);
+                var decision = pending.CompareStop(epoch, fence, System.Diagnostics.Stopwatch.GetTimestamp(),
+                    DateTime.UtcNow.Ticks, CommandExecutor.ProbeOriginalBgiProcess);
+                if (decision == OrdinaryOnlineStopDecision.Unknown)
+                {
+                    LogCheck("原上线的停止历史暂未确认，保留登记并继续等待");
+                    return (null, null, true, false);
+                }
+                if (decision == OrdinaryOnlineStopDecision.Stopped)
+                {
+                    LogCheck("原上线之后已有手动停止记录，未沿用原上线登记");
+                    return default;
+                }
+            }
+            else if (stop != expectedStop)
             {
                 LogCheck("BGI 已有新的手动停止记录，未沿用原上线登记。", $"原停止版本={expectedStop}，当前={stop}");
                 return default;
@@ -568,6 +600,7 @@ public partial class MainViewModel
             return false;
         }
         if (!await _assistantRoomSwitchGate.WaitAsync(0, ct)) return NotSubmitted("另一个房间操作正在进行");
+        var holdsSwitchGate = true;
         try
         {
             await fence.Verify(ct);
@@ -578,10 +611,32 @@ public partial class MainViewModel
             using var configTransfer = transfer;
             var registration = _config is { PlayerUid: { Length: > 0 } uid, BgiPath: { Length: > 0 } path }
                 ? new OnlineIntentLifecycle.ConfirmedRoomRegistration(uid, path, CurrentControlContext(), allowBgiRestart) : null;
+            ct.ThrowIfCancellationRequested();
+            OrdinaryOnlineOrigin? ordinary = null;
+            if (fence.OrdinarySwitch is { } original && registration is not null && !IsPotRoom && !IsChuanSanRoom && !HasPurchaseResetContext
+                && CaptureOrdinaryOnlineOrigin(local: false, original.ReceivedAt, original.Timestamp,
+                    fence.Epoch, fence.StopVersion) is { } origin)
+                ordinary = origin with { RoomSwitchBgiPath = registration.BgiPath };
             fence.RegistrationInFlight = true;
-            var generation = _intentLifecycle.RaiseLocalIntent("command", null, null, roomChain: fence);
+            var generation = _intentLifecycle.RaiseLocalIntent("command", null, null, roomChain: fence, ordinary: ordinary);
             if (!ReferenceEquals(_intentLifecycle.GetRoomChainOrigin(generation), fence)) return NotSubmitted($"本机上线代次 {generation} 未绑定这条切房请求");
             var target = $"房间 {client.CurrentRoomCode}，上线代次={generation}，{source}";
+            if (ordinary != null && _intentLifecycle.ReadOrdinaryPending(generation) is { } pending)
+            {
+                // 只有真正建立了普通待办才切换恢复路径；旧入口仍按原连接回执核验。
+                fence.PendingRegistration = registration;
+                // 切房已完成。普通上报在切房锁内会被拒绝，先交接原编号，再由普通入口核验房间与停止事实。
+                _assistantRoomSwitchGate.Release();
+                holdsSwitchGate = false;
+                if (!await ReportOrdinaryOnlineAsync(pending))
+                {
+                    if (_intentLifecycle.IsOrdinaryPendingCurrent(pending))
+                        AddLog($"[切房上线] 登记待核对，保留原请求自动接续（{target}）");
+                    return false;
+                }
+                AddLog($"[切房上线] 已确认在房间 {client.CurrentRoomCode} 上线（登记回执，上线代次={generation}，{source}），开锄结果见联机批次记录");
+                return true;
+            }
             var stage = "获取目标房间的上线登记回执";
             try
             {
@@ -626,7 +681,7 @@ public partial class MainViewModel
         finally
         {
             fence.RegistrationInFlight = false;
-            _assistantRoomSwitchGate.Release();
+            if (holdsSwitchGate) _assistantRoomSwitchGate.Release();
         }
     }
 }

@@ -11,6 +11,35 @@ public sealed class NativeSingleAuthoringTests : IDisposable
     private readonly string _root=Path.Combine(Path.GetTempPath(),"single-ui-"+Guid.NewGuid().ToString("N"));
     public void Dispose(){if(Directory.Exists(_root))Directory.Delete(_root,true);}
     [Fact]
+    public void IndependentTaskUsesSelectedExecutorAndCannotBeAddedFromCache()
+    {
+        var catalog = new ResourceCatalogService(() => null, Path.Combine(_root, "cache.json"));
+        var edit = new WorkflowEditVm(new WorkflowDocument { Name = "计划", Nodes = [] }, "rev", catalog);
+        void Load(string id, string name, bool cached = false)
+        {
+            catalog.SetRemoteSnapshot(new ResourceCatalogSnapshot { Entries = [new()
+            {
+                Kind = TaskCenterResourceKind.IndependentTask, StableId = "independent:" + id, DisplayName = name,
+                ConfigRevision = "independent-v1", SingleExecutionSupported = true, IsFromCache = cached
+            }] });
+            edit.RefreshCatalog(catalog);
+        }
+        Load("domain", "自动秘境");
+        Assert.Equal("domain", Assert.Single(edit.AppendSources).TaskId);
+        edit.AppendNodeCommand.Execute(null);
+        var node = Assert.Single(edit.BuildSubmissionCopy().Nodes);
+        Assert.Equal("resource.independentTask", node.Kind);
+        Assert.Equal("domain", node.Ref!.TaskId);
+        Assert.Equal("自动秘境", node.Ref.Config);
+        Load("cook", "自动烹饪");
+        Assert.Equal("cook", Assert.Single(edit.AppendSources).TaskId);
+        Assert.Equal(-1, edit.AppendSourceIndex);
+        Load("domain", "自动秘境", cached: true);
+        Assert.Empty(edit.AppendSources);
+        Assert.Equal("自动秘境 · 独立任务", Assert.Single(edit.Nodes).DisplayName);
+    }
+
+    [Fact]
     public async Task LiveSupportedSingleAppendsExactOwnerTaskAndRevision()
     {
         var transport=new LiveTransport();
@@ -18,7 +47,9 @@ public sealed class NativeSingleAuthoringTests : IDisposable
         await catalog.RefreshAsync();
         var draft=new WorkflowDocument{Name="mixed",Nodes=[]};
         var edit=new WorkflowEditVm(draft,"rev",catalog);
-        var source=Assert.Single(edit.AppendSources.Where(s=>s.Kind==TaskCenterResourceKind.SingleTask));
+        var singles = edit.AppendSources.Where(s => s.Kind == TaskCenterResourceKind.SingleTask).ToArray();
+        Assert.Equal(new[] { "task-duplicate-2", "disabled" }, singles.Select(s => s.TaskId));
+        var source = singles[0];
         Assert.Contains("配置:原生 / 重复领取邮件",source.Line);
         edit.AppendSourceIndex=edit.AppendSources.IndexOf(source);
         edit.AppendNodeCommand.Execute(null);
@@ -56,7 +87,7 @@ public sealed class NativeSingleAuthoringTests : IDisposable
         {
             catalog.SetRemoteSnapshot(new ResourceCatalogSnapshot { Entries = [.. entries] });
             edit.RefreshCatalog(catalog);
-            Assert.Empty(edit.AppendSources);
+            Assert.Equal(entries.Select(e => e.StableId), edit.AppendSources.Select(s => s.StableId));
         }
         ShowTarget(Entry("其他", "领取邮件"), Entry("清体", "合成树脂"));
         Assert.Equal("合成树脂", node.DisplayName);

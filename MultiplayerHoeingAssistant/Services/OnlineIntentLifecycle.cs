@@ -42,8 +42,10 @@ public sealed class OnlineIntentLifecycle
         Func<CancellationToken, Task> Verify, CancellationToken Lifetime)
     {
         internal long? TailStopGeneration { get; init; }
+        internal (DateTime ReceivedAt, long Timestamp)? OrdinarySwitch { get; init; }
         // A confirmed registration outlives transient transport sessions, not explicit cancellation.
         internal volatile ConfirmedRoomRegistration? Registration;
+        internal ConfirmedRoomRegistration? PendingRegistration;
         internal volatile bool RegistrationInFlight;
     }
     private RoomChainOrigin? _roomChainOrigin;
@@ -145,6 +147,9 @@ public sealed class OnlineIntentLifecycle
                 || _ordinaryPending is not { } pending || pending.Id != expected.Id
                 || !pending.CanSendOn(connection, stableReceiptReplay)
                 || pending.RoomInstanceId != null && pending.RoomInstanceId != roomInstanceId) return false;
+            if (pending.Origin.RoomSwitchBgiPath != null && (string.IsNullOrWhiteSpace(roomInstanceId)
+                || string.IsNullOrWhiteSpace(serverEpoch) || pending.DispatchServerEpoch != null && serverEpoch != pending.DispatchServerEpoch))
+                return false;
             if (pending.DispatchConnection != connection || pending.Phase == OrdinaryOnlinePhase.WaitingDispatch
                 || pending.DispatchServerEpoch == null && serverEpoch != null || pending.RoomInstanceId == null && roomInstanceId != null)
             {
@@ -203,12 +208,14 @@ public sealed class OnlineIntentLifecycle
             || _ordinaryPending is { Phase: OrdinaryOnlinePhase.Withdrawn } pending && pending.Id == expected.Id;
     }
 
-    internal void WithdrawOrdinaryPending(OrdinaryPendingOnlineIntent? expected = null)
+    internal bool WithdrawOrdinaryPending(OrdinaryPendingOnlineIntent? expected = null, bool onlyWhileWaiting = false)
     {
         string? transition = null;
         lock (_gate)
         {
-            if (_ordinaryPending is not { Closed: false } pending || expected != null && pending.Id != expected.Id) return;
+            if (_ordinaryPending is not { Closed: false } pending || expected != null && pending.Id != expected.Id) return false;
+            // 心跳发出后原请求可能已交给批次。只允许人工停止或批次自身处理已受理的工作。
+            if (onlyWhileWaiting && !pending.CanReport) return false;
             CloseOrdinaryLocked(OrdinaryOnlinePhase.Withdrawn);
             if (_state == OnlineIntentState.Armed && _armedIntentGeneration == pending.Generation)
             {
@@ -217,6 +224,7 @@ public sealed class OnlineIntentLifecycle
             }
         }
         if (transition != null) _log(transition);
+        return true;
     }
 
     // When the original ordinary/auto room is discovered to have purchase purpose,
@@ -929,6 +937,9 @@ public sealed class OnlineIntentLifecycle
             if (_ordinaryPending is { Phase: OrdinaryOnlinePhase.DispatchPossible or OrdinaryOnlinePhase.Registered } pending && pending.Generation == gen)
             {
                 _ordinaryRestored = false;
+                // 初次回执丢失时，由原请求的后续核对确认同一份切房登记。
+                if (_roomChainOrigin is { PendingRegistration: { } original } chain)
+                    chain.Registration = original;
                 if (pending.Phase != OrdinaryOnlinePhase.Registered)
                     SetOrdinaryLocked(pending with { Phase = OrdinaryOnlinePhase.Registered });
                 PersistOrdinaryLocked();

@@ -99,7 +99,14 @@ public sealed partial class FourMemberFinishEntryTests
     public Task FourMembersResumeOriginalRegistrationAfterMissingBgiStartsOnce()
         => RunRoomRegistrationAsync(false, false, false, coldStart: true);
 
-    private Task RunRoomRegistrationAsync(bool cancelOnlineBeforeReconnect, bool sameProcess, bool stopChanged, bool coldStart)
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task OrdinarySwitchChecksPreviousStopBeforeBindingReplacement(bool stoppedBeforeRestart)
+        => RunRoomRegistrationAsync(false, false, false, coldStart: false, stoppedBeforeRestart);
+
+    private Task RunRoomRegistrationAsync(bool cancelOnlineBeforeReconnect, bool sameProcess, bool stopChanged, bool coldStart,
+        bool? stoppedBeforeRestart = null)
         => RunInIsolatedApplicationAsync(async () =>
     {
         const string self = "100000081", other = "100000082", group = "联机主体";
@@ -109,6 +116,7 @@ public sealed partial class FourMemberFinishEntryTests
         using var bgi = new FinishBgiPeer(group, "其他任务");
         var stopVersion = 0L;
         var stopFenceUnavailable = 0;
+        long? previousStop = null;
         using var testProcess = Process.GetCurrentProcess();
         var processStart = testProcess.StartTime.ToUniversalTime().Ticks;
         pipe.BodyForTest = (op, data) =>
@@ -118,6 +126,7 @@ public sealed partial class FourMemberFinishEntryTests
             var version = Interlocked.Read(ref stopVersion);
             return (true, null, null, new { bgiEpoch = new { processId = Environment.ProcessId, startTicksUtc = processStart },
                 stopVersion = version, lastManualStopTimestamp = version == 0 ? (long?)null : Stopwatch.GetTimestamp(),
+                previousPurchaseStopTimestamp = previousStop, previousStopHistoryKnown = true,
                 monotonicFrequency = Stopwatch.Frequency });
         };
         pipe.Start();
@@ -183,7 +192,7 @@ public sealed partial class FourMemberFinishEntryTests
             // Represent the exited process by the same PID with an earlier start time. The replacement
             // must pass the real OS process binding and read its own stop version through the pipe.
             var original = sameProcess ? replacement : new BgiEpoch { ProcessId = replacement.ProcessId, StartTicksUtc = replacement.StartTicksUtc - 1 };
-            var originalStopVersion = sameProcess ? 0L : 7L;
+            var originalStopVersion = sameProcess || stoppedBeforeRestart == true ? 0L : 7L;
             var originalReads = 0;
             var origin = new OnlineIntentLifecycle.RoomChainOrigin(local.DesktopControlContext, original, originalStopVersion,
                 ct =>
@@ -193,7 +202,29 @@ public sealed partial class FourMemberFinishEntryTests
                         throw new TimeoutException("模拟登记成功后原 IPC 暂不可读");
                     return Task.CompletedTask;
                 }, oldMailbox.Token);
-            Assert.True(await (Task<bool>)Call(vm, "ReportAssistantRoomChainOnlineAsync", origin, oldMailbox.Token, !sameProcess)!);
+            if (stoppedBeforeRestart is null)
+                Assert.True(await (Task<bool>)Call(vm, "ReportAssistantRoomChainOnlineAsync", origin, oldMailbox.Token, !sameProcess)!);
+            else
+            {
+                // 模拟已登记的旧进程。替换进程的真实身份由当前管道核对，旧 PID 的启动标记已不同。
+                Call(vm, "LoadOrdinaryOnlineRecord");
+                var life = (OnlineIntentLifecycle)typeof(MainViewModel).GetField("_intentLifecycle",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(vm)!;
+                var now = Stopwatch.GetTimestamp();
+                var request = (OrdinaryOnlineOrigin)Call(vm, "CaptureOrdinaryOnlineOrigin", false, DateTime.UtcNow,
+                    now, original, originalStopVersion, null!)!;
+                origin.PendingRegistration = new(self, config.BgiPath, (string)Call(vm, "CurrentControlContext")!, true);
+                var gen = life.RaiseLocalIntent("command", null, null, roomChain: origin,
+                    ordinary: request with { RoomSwitchBgiPath = config.BgiPath });
+                var pending = life.ReadOrdinaryPending()!;
+                var access = await local.ReadPurchaseRoomAccessAsync(done.Token);
+                var receipt = await local.ReadRecoverableOnlineStateAsync(gen, done.Token);
+                Assert.Equal("not_seen", receipt.State);
+                Assert.True(await local.ReportOnlineEventAsync(gen, true, beforeWriting: () => life.TryMarkOrdinaryDispatch(
+                    pending, local.DesktopControlContext, access.RoomInstanceId, receipt.ServerEpoch, false, false), intentTimestamp: now));
+                life.NoteReportDelivered(gen);
+                if (stoppedBeforeRestart == true) previousStop = Stopwatch.GetTimestamp();
+            }
             oldMailbox.Cancel();
             var peer = new ControlledPeer(teammate, other, false);
             peerTasks.Add(peer.RunAsync(done.Token));
@@ -249,7 +280,7 @@ public sealed partial class FourMemberFinishEntryTests
                 Volatile.Write(ref stopFenceUnavailable, 0);
             }
             Call(vm, "RetryPendingCoordinatedCleanupAfterConnection"); // Fetch and replay the server's original batch.
-            if (cancelOnlineBeforeReconnect || stopChanged)
+            if (cancelOnlineBeforeReconnect || stopChanged || stoppedBeforeRestart == true)
             {
                 await WaitAsync(() => peer.Last?.Phase == "aborted", Diagnostics);
                 Assert.Null(Active(vm));
@@ -297,6 +328,223 @@ public sealed partial class FourMemberFinishEntryTests
             if (CurrentClient(vm) is { } local) await local.DisposeAsync();
             BgiExternalClient.PipeNameOverrideForTest = previous;
             IpcClient.PipeNameOverrideForTest = previousIpc;
+        }
+    });
+
+    [Theory]
+    [InlineData("refresh")]
+    [InlineData("reconnect")]
+    [InlineData("clear")]
+    [InlineData("clear-during-recovery")]
+    [InlineData("stop")]
+    [InlineData("switch")]
+    public Task BgiSwitchOnlineKeepsOriginalRegistrationWhileWaitingForFour(string scenario) => RunInIsolatedApplicationAsync(async () =>
+    {
+        const string group = "联机主体";
+        List<string> roster = ["100000091", "100000092", "100000093", "100000094"];
+        var self = roster[0];
+        await using var server = await IsolatedCoordinator.StartAsync("waiting-" + scenario);
+        await using var pipe = new BgiInstancePipeDouble();
+        using var bgi = new FinishBgiPeer(group, "采集") { RoomMailbox = true };
+        using var monitor = new BgiProcessMonitor(Environment.ProcessPath!);
+        using var done = new CancellationTokenSource();
+        var ack = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checkingStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseCheck = new ManualResetEventSlim();
+        var holdCheck = 0;
+        long stopVersion = 0;
+        var profile = new AssistantRoomProfile
+        {
+            Id = Guid.NewGuid().ToString("N"), Name = "联机锄地", ServerUrl = server.Url,
+            RoomCode = AssistConfig.GenerateLegacyRoomCode(roster), Password = "waiting-room-password",
+            TeamUids = roster, ExpectedHoeingPlayers = 4, OnlineHoeingGroupNames = [group], OnlineHoeingGroupTypes = ["group"]
+        };
+        var other = new AssistantRoomProfile
+        {
+            Id = Guid.NewGuid().ToString("N"), Name = "另一房", ServerUrl = server.Url,
+            RoomCode = AssistConfig.GenerateLegacyRoomCode([self, "100000095"]), Password = profile.Password,
+            TeamUids = [self, "100000095"], ExpectedHoeingPlayers = 2
+        };
+        var signal = new { id = Guid.NewGuid().ToString("N"), runId = Guid.NewGuid().ToString("N"),
+            kind = "switchOnline", targetRoomName = profile.Name, stopVersion = 0L };
+        pipe.BodyForTest = (op, data) =>
+        {
+            if (op == "ext.roomAction.peek") return (true, null, null, new { signal = ack.Task.IsCompleted ? null : signal });
+            if (op == "ext.roomAction.ack")
+            {
+                ack.TrySetResult(data!.Value.GetProperty("accepted").GetBoolean());
+                return (true, null, null, new { confirmed = true });
+            }
+            if (op == "ext.execution.manualStopFence" && Interlocked.Exchange(ref holdCheck, 0) == 1)
+            {
+                checkingStop.TrySetResult();
+                releaseCheck.Wait(TimeSpan.FromSeconds(5));
+            }
+            if (op == "ext.execution.manualStopFence" && Interlocked.Read(ref stopVersion) != 0)
+                return (true, null, null, new { bgiEpoch = new { processId = Environment.ProcessId,
+                    startTicksUtc = Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks },
+                    stopVersion = 1L, lastManualStopTimestamp = Stopwatch.GetTimestamp(), monotonicFrequency = Stopwatch.Frequency });
+            return bgi.Reply(op, data);
+        };
+        pipe.Start();
+        var previous = BgiExternalClient.PipeNameOverrideForTest;
+        var previousIpc = IpcClient.PipeNameOverrideForTest;
+        BgiExternalClient.PipeNameOverrideForTest = IpcClient.PipeNameOverrideForTest = pipe.PipeName;
+        using var external = new BgiExternalClient();
+        var vm = new MainViewModel();
+        var observer = new MainViewModel();
+        await using var second = new SignalRClient();
+        await using var third = new SignalRClient();
+        await using var fourth = new SignalRClient();
+        SignalRClient[] teammates = [second, third, fourth];
+        var peers = teammates.Select((client, i) => new ControlledPeer(client, roster[i + 1], false)).ToArray();
+        Task[] peerTasks = [];
+        string Info() => Diagnostics(vm, bgi, peers, server);
+        bool Ready(MainViewModel view) => view.Members.Any(m => m.PlayerUid == self && m.OnlineReady);
+        ControlStatus Status(string uid) => new()
+        {
+            PlayerUid = uid, PlayerName = uid, BgiStatus = "running", BgiVersion = CoordinatorEntryServerData.BgiVersion,
+            ConfigGroups = [group, "采集"], OnlineHoeingGroupNames = [group], OnlineHoeingGroupTypes = ["group"],
+            ExpectedHoeingPlayers = 4, HoeingCompletionAction = new("stop", "group", "", 0)
+        };
+        try
+        {
+            Assert.Equal(BgiExternalLinkState.Ready, await external.StartAsync());
+            // 既覆盖同房上线，也从另一个房间实际切入目标房间再恢复。
+            var source = scenario == "reconnect" ? other : profile;
+            var config = new AssistConfig { PlayerUid = self, PlayerName = self, ClientInstanceId = Guid.NewGuid().ToString("N"),
+                BgiPath = Environment.ProcessPath!, RoomProfiles = [profile, other], ActiveRoomProfileId = source.Id,
+                BypassSystemProxy = true, DisclaimerAccepted = true };
+            source.ApplyTo(config);
+            var executor = new CommandExecutor(monitor, config.BgiPath, () => external, logger: vm.AddLog);
+            executor.BgiRunningProbeOverride = () => true;
+            executor.TaskStartBgiPresenceProbeOverride = () => true;
+            executor.TaskStartBgiLaunchOverride = () => throw new InvalidOperationException("禁止启动真实进程");
+            executor.StopProcessOverrideForTest = _ => throw new InvalidOperationException("禁止停止真实进程");
+            Set(vm, "_config", config);
+            Set(vm, "_configManager", new AssistConfigManager());
+            Set(vm, "_externalClient", external);
+            Set(vm, "_processMonitor", monitor);
+            Set(vm, "_commandExecutor", executor);
+            vm.RoomCode = source.RoomCode;
+            Call(vm, "LoadOrdinaryOnlineRecord");
+            var lifecycle = (OnlineIntentLifecycle)typeof(MainViewModel).GetField("_intentLifecycle",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(vm)!;
+            var local = await ConnectProductionClientAsync(vm);
+            await local.ReportControlStatusAsync(Status(self));
+            Set(observer, "_config", new AssistConfig { ServerUrl = server.Url, PlayerUid = self, PlayerName = "监控端",
+                TeamUids = roster, ControlRoomPassword = profile.Password, ClientInstanceId = Guid.NewGuid().ToString("N"),
+                ObserverMode = true, BypassSystemProxy = true, DisclaimerAccepted = true });
+            observer.RoomCode = profile.RoomCode;
+            Assert.False(Ready(observer));
+            await ConnectProductionClientAsync(observer);
+            for (var i = 0; i < teammates.Length; i++)
+            {
+                var uid = roster[i + 1];
+                await teammates[i].ConnectAsync(server.Url, profile.RoomCode, profile.Password, uid, uid, roster,
+                    clientInstanceId: uid, bypassSystemProxy: true);
+                await teammates[i].ReportControlStatusAsync(Status(uid));
+            }
+            Call(vm, "StartBgiRoomMailbox", external);
+            Assert.True(await ack.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+            await WaitAsync(() => Ready(vm) && Ready(observer) && lifecycle.ReadOrdinaryPending()?.Phase == OrdinaryOnlinePhase.Registered, Info);
+            Assert.Equal(profile.RoomCode, vm.RoomCode);
+            Assert.Equal(profile.Id, config.ActiveRoomProfileId);
+            if (source != profile) Assert.NotSame(local, CurrentClient(vm));
+            local = CurrentClient(vm);
+            await local.ReportControlStatusAsync(Status(self));
+            var original = lifecycle.ReadOrdinaryPending()!;
+            Assert.NotNull(original.DispatchServerEpoch);
+            Assert.NotNull(original.RoomInstanceId);
+            Assert.Null(await second.GetCurrentCoordinatedBatchAsync());
+            Assert.Equal(0, bgi.CooperativeStarts);
+            if (scenario == "refresh")
+            {
+                for (var i = 0; i < 5; i++)
+                {
+                    var previousConnection = CurrentClient(vm).DesktopControlContext;
+                    Assert.True(await (Task<bool>)Call(vm, "RefreshAsync")!);
+                    Assert.NotEqual(previousConnection, CurrentClient(vm).DesktopControlContext);
+                }
+            }
+            else
+            {
+                await local.DisposeAsync();
+                await WaitAsync(() => !Ready(observer), Info);
+                if (scenario == "clear") await (Task)Call(vm, "ClearLocalOnline", false)!;
+                if (scenario == "stop") Interlocked.Increment(ref stopVersion);
+                if (scenario == "clear-during-recovery") Volatile.Write(ref holdCheck, 1);
+                await ConnectProductionClientAsync(vm);
+                if (scenario == "clear-during-recovery")
+                {
+                    await checkingStop.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                    var clearing = (Task)Call(vm, "ClearLocalOnline", false)!;
+                    Assert.Null(lifecycle.ReadOrdinaryPending());
+                    releaseCheck.Set();
+                    await clearing;
+                }
+            }
+            if (scenario is "clear" or "stop" or "clear-during-recovery")
+            {
+                await WaitAsync(() => lifecycle.ReadOrdinaryPending() is null, Info);
+                using var withdrawal = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                while ((await CurrentClient(vm).ReadRecoverableOnlineStateAsync(original.Generation, withdrawal.Token)).State != "withdrawn")
+                {
+                    await (Task)Call(vm, "ResumeOrdinaryOnlineAsync")!;
+                    await Task.Delay(80, withdrawal.Token);
+                }
+                Assert.False(Ready(vm));
+                Assert.False(Ready(observer));
+                Assert.Equal(0, bgi.CooperativeStarts);
+                Assert.Null(await second.GetCurrentCoordinatedBatchAsync());
+                return;
+            }
+            await WaitAsync(() => Ready(vm) && Ready(observer) && lifecycle.ReadOrdinaryPending()?.DispatchConnection
+                == CurrentClient(vm).DesktopControlContext, Info);
+            Assert.Equal(original.Id, lifecycle.ReadOrdinaryPending()!.Id);
+            Assert.Equal(original.Generation, lifecycle.ArmedOnlineGeneration);
+            Assert.Equal("pending", (await CurrentClient(vm).ReadRecoverableOnlineStateAsync(original.Generation, done.Token)).State);
+            Assert.Equal(1, pipe.CountOf("ext.roomAction.ack"));
+            if (scenario == "switch")
+            {
+                Assert.True((await vm.SwitchAssistantRoomForFlowAsync(other.Id, null, done.Token)).Success);
+                await WaitAsync(() => !Ready(observer), Info);
+                Assert.Null(lifecycle.ReadOrdinaryPending());
+                Assert.Equal(other.RoomCode, vm.RoomCode);
+                Assert.False(Ready(vm));
+                Assert.Equal(0, bgi.CooperativeStarts);
+                return;
+            }
+            peerTasks = peers.Select(p => p.RunAsync(done.Token)).ToArray();
+            foreach (var teammate in teammates) Assert.True(await teammate.ReportRoomChainOnlineAsync(1, done.Token));
+            await WaitAsync(() => bgi.CooperativeStarts == 1 && Active(vm)?.Phase == "running" && peers.All(p => p.Last?.Phase == "running"), Info);
+            var batch = (await second.GetCurrentCoordinatedBatchAsync())!;
+            Assert.Equal(original.Generation, batch.IntentGenerations[self]);
+            Assert.Equal(batch.BatchId, Active(vm)!.BatchId);
+            Assert.Null(Active(observer));
+            await (Task)Call(vm, "ResumeOrdinaryOnlineAsync")!;
+            Assert.Equal(1, bgi.CooperativeStarts);
+            bgi.CompleteCooperative();
+            await WaitAsync(() => Active(vm) is null && peers.All(p => p.Last?.CleanupComplete == true), Info);
+            var finished = (await second.GetCurrentCoordinatedBatchAsync())!;
+            Assert.Equal(batch.BatchId, finished.BatchId);
+            Assert.Equal("completed", finished.Phase);
+            Assert.Equal(1, bgi.CooperativeStarts);
+        }
+        finally
+        {
+            releaseCheck.Set();
+            done.Cancel();
+            Call(vm, "StopBgiRoomMailbox");
+            foreach (var view in new[] { vm, observer })
+            {
+                Set(view, "_disposing", true);
+                StopFixtureTimers(view);
+                if (CurrentClient(view) is { } current) await current.DisposeAsync();
+            }
+            BgiExternalClient.PipeNameOverrideForTest = previous;
+            IpcClient.PipeNameOverrideForTest = previousIpc;
+            try { await Task.WhenAll(peerTasks); } catch (OperationCanceledException) { }
         }
     });
 
