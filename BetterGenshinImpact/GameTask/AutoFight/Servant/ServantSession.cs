@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using BetterGenshinImpact.Core.Config;
 using BetterGenshinImpact.Core.Input;
 using BetterGenshinImpact.Core.Simulator.Extensions;
 using BetterGenshinImpact.GameTask.AutoFight.Model;
@@ -20,6 +22,9 @@ internal sealed class ServantSession : IDisposable
     private readonly int _skipCheckMaxVotes;
     private ServantVotes? _votes;
     private readonly ServantCombat _combat;
+    private readonly bool _normalHasMovement;
+    private int _movementLogs;
+    private readonly Dictionary<Button, (KeyId Key, long DownAt)> _normalMoves = [];
     private readonly ServantMonitor _monitor;
     private readonly bool _reuseDetection;
     private readonly long _fightDeadline;
@@ -41,7 +46,10 @@ internal sealed class ServantSession : IDisposable
         _skipCheckMaxVotes = options.SkipCheckMaxVotes;
         // 外层只能在命令之间检查整场超时。HUD 持续不可读时也必须能退出当前命令。
         _fightDeadline = Environment.TickCount64 + timeoutSeconds * 1000L;
-        _combat = new ServantCombat(options, Send, action => Logger.LogInformation("仆人特化 {Action}", action));
+        _normalHasMovement = options.Normal.Any(s => s.Stroke == Stroke.Down &&
+            s.Button is Button.W or Button.S or Button.A or Button.D);
+        _combat = new ServantCombat(options, Send, action => Logger.LogInformation("仆人特化 {Action}", action),
+            () => Environment.TickCount64);
         _monitor = new ServantMonitor(avatar, options.CheckActiveAvatar) { ReadCooldown = true };
         _reuseDetection = options.ReuseDetection;
         _stop = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -117,6 +125,8 @@ internal sealed class ServantSession : IDisposable
         if (_worker == null)
         {
             if (_combat.LogEnabled) Logger.LogInformation("仆人特化已启动，开始检测生命之契");
+            if (_combat.LogEnabled && !_normalHasMovement)
+                Logger.LogInformation("仆人特化 当前生效的主循环普攻脚本没有移步动作，请核对本次使用的全局或配置组设置");
             _worker = _monitor.StartAsync(_reuseDetection, _stop.Token);
         }
         try
@@ -213,7 +223,7 @@ internal sealed class ServantSession : IDisposable
         return false;
     }
 
-    private static void Send(Button button, Stroke stroke)
+    private void Send(Button button, Stroke stroke)
     {
         var action = button switch
         {
@@ -227,6 +237,29 @@ internal sealed class ServantSession : IDisposable
             Button.Burst => GIActions.ElementalBurst,
             _ => throw new ArgumentOutOfRangeException(nameof(button))
         };
+        // 中断或暂停时可能已经切换阶段，仍需松开当时实际按下的键。
+        if (stroke == Stroke.Up && _normalMoves.Remove(button, out var move))
+        {
+            InputHub.Foreground.Keyboard.KeyUp(move.Key.ToVK());
+            if (_combat.LogEnabled && _movementLogs < 4)
+            {
+                _movementLogs++;
+                Logger.LogInformation("仆人特化 普攻移步 {Direction}（按键 {Key}，按住 {Duration} 毫秒）",
+                    button, move.Key, Environment.TickCount64 - move.DownAt);
+            }
+            return;
+        }
+        if (_combat.Current == Phase.Normal && stroke == Stroke.Down &&
+            button is Button.W or Button.S or Button.A or Button.D)
+        {
+            var key = action.ToActionKey();
+            // BGI 对未识别的键位会直接忽略。只在本脚本内回退到明确写出的方向键。
+            if (key is KeyId.None or KeyId.Unknown)
+                key = button switch { Button.W => KeyId.W, Button.S => KeyId.S, Button.A => KeyId.A, _ => KeyId.D };
+            InputHub.Foreground.Keyboard.KeyDown(key.ToVK());
+            _normalMoves[button] = (key, Environment.TickCount64);
+            return;
+        }
         InputHub.Foreground.SimulateAction(action, stroke switch
         {
             Stroke.Down => KeyType.KeyDown,

@@ -45,6 +45,30 @@ internal static class ServantScript
 
     public static Step[] ParseSkillCharge(string script) => Parse(script, allowSkill: true);
 
+    // 只切分原脚本，不替换点击、移步或等待。跨越两次普攻仍按住的按键不能从中拆开。
+    public static Step[][] NormalParts(Step[] steps)
+    {
+        var parts = new List<Step[]>();
+        int start = 0, attacks = 0, held = 0;
+        for (int i = 0; i < steps.Length; i++)
+        {
+            var step = steps[i];
+            if (step is { Button: Button.Attack, Stroke: Stroke.Down or Stroke.Press })
+            {
+                if (attacks > 0 && attacks % 2 == 0 && held == 0)
+                {
+                    parts.Add(steps[start..i]);
+                    start = i;
+                }
+                attacks++;
+            }
+            if (step.Stroke == Stroke.Down) held++;
+            if (step.Stroke == Stroke.Up) held--;
+        }
+        parts.Add(start == 0 ? steps : steps[start..]);
+        return parts.ToArray();
+    }
+
     public static Step[] Parse(string script) => Parse(script, allowSkill: false);
 
     private static Step[] Parse(string script, bool allowSkill)

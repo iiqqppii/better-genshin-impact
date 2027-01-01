@@ -12,9 +12,12 @@ internal enum Phase
 internal enum Checkpoint { None, OpeningComplete, OpeningHit, TargetFound, Miss, Quiet, Returned, BondUnavailable }
 
 /// <summary>战斗线程独占。一场一个实例，仅通过 TXT check 交接并保存续接阶段。</summary>
-internal sealed class ServantCombat(ServantOptions options, Action<Button, Stroke> send, Action<string>? log = null)
+internal sealed class ServantCombat(ServantOptions options, Action<Button, Stroke> send, Action<string>? log = null,
+    Func<long>? inputClock = null)
 {
     private readonly ServantSequence _sequence = new(send);
+    private readonly Step[][] _normalParts = ServantScript.NormalParts(options.Normal);
+    private int _normalPart;
     private ServantFrame _actionStart = null!; // 进入各脚本时的不可变快照
     private long? _normalSince;
     private long? _unreadableSince;
@@ -66,6 +69,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     public Checkpoint Returned()
     {
         EndNormalRun();
+        _normalPart = 0;
         _unreadableSince = null;
         _sequence.Stop();
         _started = true;
@@ -99,7 +103,34 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         }
     }
 
-    // 普攻单元入口和每两次普攻之间使用相同的优先级。无动作时由调用方继续原脚本。
+    private void BeginNormal(ServantFrame frame) => Begin(Phase.Normal, frame, _normalParts[_normalPart]);
+
+    // 每个分段都由原来的脚本执行器完整执行，包括最后的松键和等待。
+    private Checkpoint RunNormal(long now, ServantFrame frame, bool canBurst)
+    {
+        if (!_sequence.Complete(now, inputClock)) return Checkpoint.None;
+        _normalPart = (_normalPart + 1) % _normalParts.Length;
+        if (frame.Bond == null)
+        {
+            // 无有效读数时照旧打完整个单元，再交给 TXT 检查。
+            if (_normalPart == 0) return Handoff(Checkpoint.BondUnavailable, Phase.Main);
+        }
+        else
+        {
+            // W、S 结束和 A、D 结束使用同一套检查。check 返回仍可从 A、D 续接。
+            if (_quietDue) return Handoff(Checkpoint.Quiet, Phase.Main);
+            if (TryMainAction(now, frame, canBurst)) return Checkpoint.None;
+            if (_normalPart == 0)
+            {
+                Current = Phase.Main;
+                return Checkpoint.None;
+            }
+        }
+        BeginNormal(frame);
+        _sequence.Complete(now, inputClock);
+        return Checkpoint.None;
+    }
+
     private bool TryMainAction(long now, ServantFrame frame, bool canBurst)
     {
         if (canBurst && LowBondBurst(frame))
@@ -288,6 +319,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         var result = Advance(now, frame);
         if (result is Checkpoint.OpeningHit or Checkpoint.TargetFound)
             _bondAtCheck = frame?.Bond;
+        if (Current is not (Phase.Main or Phase.Normal)) _normalPart = 0;
         if (result != Checkpoint.None || Current is not (Phase.Main or Phase.Normal))
             EndNormalRun();
         return result;
@@ -421,7 +453,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
             if (collect)
                 Begin(Phase.Collect, f, ServantScript.Collect);
             else
-                Begin(Phase.Normal, f, options.Normal);
+                BeginNormal(f);
             return Checkpoint.None;
         }
 
@@ -461,12 +493,13 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
             }
             // 持续读不到契时只能普攻，不能推断空契、收契或进入 E 试探。
             // 其他分支保留进度，先交给 TXT 检查，恢复读数后再续接。
-            if (Current == Phase.Main) Begin(Phase.Normal, f, options.Normal);
+            if (Current == Phase.Main) BeginNormal(f);
             if (!continuing && Current != Phase.Normal)
             {
                 Pause(now);
                 return Checkpoint.BondUnavailable;
             }
+            if (Current == Phase.Normal) return RunNormal(now, f, canBurst);
             if (!_sequence.Complete(now)) return Checkpoint.None;
             return Handoff(Checkpoint.BondUnavailable, Phase.Main);
         }
@@ -481,25 +514,13 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
                 break;
             case Phase.Main:
                 if (!TryMainAction(now, f, canBurst))
-                    Begin(Phase.Normal, f, options.Normal);
+                    BeginNormal(f);
                 break;
             case Phase.Normal:
                 // 连续的短普攻单元共用时间窗。检测只读后台结果，不为等契变化暂停动作。
                 _normalSince ??= now;
                 _quietDue |= f.QuietDuring(_normalSince.Value);
-                var progress = _sequence.AdvanceNormal(now);
-                if (progress == ServantSequence.Progress.BetweenPairs)
-                {
-                    if (TryMainAction(now, f, canBurst)) break;
-                    progress = _sequence.AdvanceNormal(now);
-                }
-                if (progress == ServantSequence.Progress.Completed)
-                {
-                    // 续接走普攻循环入口，避免连续静止时永远没有机会检查 Q、收契和 E。
-                    if (_quietDue) return Handoff(Checkpoint.Quiet, Phase.Main);
-                    Current = Phase.Main;
-                }
-                break;
+                return RunNormal(now, f, canBurst);
             case Phase.Probe:
                 // 只有脚本实际按下左键时才记录。提前命中、暂停后恢复都不会多记一次。
                 var previousPress = _sequence.AttackStartedAt;
