@@ -9,6 +9,9 @@ internal static class ServantBondDetector
     private const int Left = 803, Right = 1110;
     private const int Shoulder = 810 - Left;
     private const int Width = Right - Left;
+    private const int TipWidth = 10;
+    private const int Stride = Width + TipWidth; // 多取右尖角，横线和左斜边的扫描范围保持不变。
+    private const int MinBand = 6;
     private const int LowBondWidth = 37;
     private static readonly Scalar LowerRgb = new(252, 120, 120);
     private static readonly Scalar UpperRgb = new(255, 160, 160);
@@ -16,7 +19,7 @@ internal static class ServantBondDetector
 
     // 1080p 实测：从零契连续触发专武，25%、50%、75% 的水平段分别为 30、70、110px。
     // 右端斜角占 10px。无色带时没有斜角补偿，铺满两端时另行判断。
-    private static double ToPercent(double width) => width <= 0 ? 0 : (width + 10) * 25 / 40;
+    private static double ToPercent(double width) => width <= 0 ? 0 : (width + TipWidth) * 25 / 40;
 
     public static bool IsLow(double? bond) => bond <= ToPercent(LowBondWidth);
 
@@ -40,13 +43,14 @@ internal static class ServantBondDetector
 
     internal static double? Read(Mat image, bool red, Buffers buffers)
     {
-        using var crop = new Mat(image, new Rect(Left, 998, Width, 23));
+        using var crop = new Mat(image, new Rect(Left, 998, Stride, 23));
         var rgb = buffers.Rgb;
         var mask = buffers.Mask;
         Cv2.CvtColor(crop, rgb, ColorConversionCodes.BGR2RGB);
         // 只在 OpenCV 新建的连续输出上取 Span，原始截图可能有行间填充或是 BGRA。
         var pixels = rgb.AsSpan<Vec3b>();
         var color = IconColor(image, buffers.Icon);
+        double? tip = 0;
         if (color is { } c)
         {
             // 图标内部和细线的混色程度不同。放宽亮度容差，保留红色相对绿、蓝的优势。
@@ -63,18 +67,84 @@ internal static class ServantBondDetector
             var calibrated = Measure(matches, pixels);
             // 已看到色带但双条不一致时，不能再用窄色域截出一对更短的契条。
             if (calibrated != 0) return calibrated;
+            tip = MeasureTip(matches);
         }
         // 图标与契条可能受不同特效影响。固定色也必须通过双条校验。
         Cv2.InRange(rgb, LowerRgb, UpperRgb, mask);
         double? measured = Measure(mask.AsSpan<byte>());
         if (measured != 0) return measured;
 
-        // 图标仍在、出现单边色带或血条不可见时，不能把识别失败当成空契放 Q。
-        if (color != null) return null;
-        var pixel = pixels[12 * Width + 814 - Left];
-        bool health = red || pixel.Item1 >= 155 && pixel.Item2 < 125 &&
-            (pixel.Item1 > pixel.Item0 || pixel.Item0 >= 200);
-        return health ? 0 : null;
+        // 两种颜色都没量到横线才用尖角。无图标时还需确认血条，避免背景红光触发低契 Q。
+        if (color == null)
+        {
+            var pixel = pixels[12 * Stride + 814 - Left];
+            bool health = red || pixel.Item1 >= 155 && pixel.Item2 < 125 &&
+                (pixel.Item1 > pixel.Item0 || pixel.Item0 >= 200);
+            if (!health) return null;
+        }
+        if (tip == 0) tip = MeasureTip(mask.AsSpan<byte>());
+        return tip == 0 && color != null ? null : tip;
+    }
+
+    // 右尖角从中间向上下两侧展开。按行找外缘，验证两条约 45° 的斜边，拒绝单边和实心色块。
+    private static double? MeasureTip(ReadOnlySpan<byte> mask)
+    {
+        Span<int> edge = stackalloc int[23];
+        int first = edge.Length, last = -1;
+        for (int y = 0; y < edge.Length; y++)
+        {
+            var row = mask.Slice(y * Stride + Width, TipWidth);
+            edge[y] = row.LastIndexOf(byte.MaxValue);
+            if (edge[y] < 0) continue;
+            if (edge[y] - row.IndexOf(byte.MaxValue) >= 5) return null;
+            first = Math.Min(first, y);
+            last = y;
+        }
+        if (last < 0) return 0;
+
+        // 不同场景的中心在 y=1009 或 1010，尖端在 x≈1117。边缘混色允许一像素偏差。
+        for (int center = 11; center <= 12; center++)
+        {
+            int up = center - first, down = last - center;
+            int peak = edge[center];
+            if (peak < 6 || Math.Min(up, down) < 2 || Math.Max(up, down) >= TipWidth ||
+                Math.Abs(up - down) > 1) continue;
+            bool valid = true;
+            for (int y = first; y <= last; y++)
+            {
+                // 斜边接到横线时，最外缘会在交界列多停一行，不再向左延伸。
+                int expected = Math.Max(0, peak - Math.Abs(y - center));
+                if (edge[y] < 0 || edge[y] > peak || Math.Abs(edge[y] - expected) > 1)
+                {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid) continue;
+
+            // 横线不足 6 列时，只有完整尖角可以为短横线提供佐证。
+            int top = ShortBand(mask, 0), bottom = ShortBand(mask, 16);
+            if (top + bottom > 0)
+            {
+                if (Math.Min(up, down) < 6 || Math.Abs(top - bottom) > 1) return null;
+                // 短横线也必须在血条中间留出空隙，不能把贯穿上下的红光算进长度。
+                for (int x = Width - Math.Max(top, bottom); x < Width; x++)
+                    if (Height(mask, x, 8, 15) >= 3) return null;
+                return ToPercent((top + bottom) / 2d);
+            }
+            // 完整斜边从尖端算起约 8 行，对应换算公式中的 10px 补偿。半个尖角只计一半。
+            double fraction = Math.Min(1, (up + down + 2) / 16d);
+            return fraction * TipWidth * 25 / 40;
+        }
+        return null;
+    }
+
+    private static int ShortBand(ReadOnlySpan<byte> mask, int row)
+    {
+        int length = 0;
+        while (length < MinBand - 1 && Height(mask, Width - length - 1, row, row + 7) >= 2)
+            length++;
+        return length;
     }
 
     private static double? Measure(ReadOnlySpan<byte> mask, ReadOnlySpan<Vec3b> calibrated = default)
@@ -103,7 +173,7 @@ internal static class ServantBondDetector
         for (int x = Math.Max(a.Start, b.Start); x < Math.Min(a.End, b.End); x++)
         {
             if (Height(mask, x, 8, 15) >= 3) filled++;
-            if (mask[x] != 0 && mask[22 * Width + x] != 0) overflow++;
+            if (mask[x] != 0 && mask[22 * Stride + x] != 0) overflow++;
         }
         if (filled > Math.Max(2, a.Length * 0.1) || overflow > a.Length * 0.25) return null;
 
@@ -133,7 +203,7 @@ internal static class ServantBondDetector
             int sum = 0;
             for (int y = firstRow; y < endRow; y++)
             {
-                var p = pixels[y * Width + x];
+                var p = pixels[y * Stride + x];
                 sum += p.Item0 - p.Item1;
             }
             return (double)sum / (endRow - firstRow);
@@ -156,7 +226,7 @@ internal static class ServantBondDetector
     {
         int count = 0;
         for (int y = first; y < end; y++)
-            if (mask[y * Width + x] != 0) count++;
+            if (mask[y * Stride + x] != 0) count++;
         return count;
     }
 
@@ -183,7 +253,7 @@ internal static class ServantBondDetector
                 covered++;
                 if (++counts[h] > counts[height]) height = h;
             }
-            if (covered >= 6 && covered >= (end - start) * 0.85)
+            if (covered >= MinBand && covered >= (end - start) * 0.85)
             {
                 // 用最常见的厚度计算面积，避免单个亮点把整条的分母从 4 抬到 5。
                 int area = 0;

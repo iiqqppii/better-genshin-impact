@@ -292,6 +292,134 @@ public class ServantTrackingTests
         Cv2.Rectangle(image, new Rect(1082, 964, 20, 6), color, -1);
     }
 
+    // 1080p 右端每行约 4px，尖端向上下两侧每行回退 1px。用左侧截断模拟增契。
+    private static void RightTip(Mat image, Scalar color, int columns, int center = 1010)
+    {
+        for (int distance = 1 - columns; distance < columns; distance++)
+        {
+            int end = 1118 - Math.Abs(distance);
+            int start = Math.Max(1118 - columns, end - 4);
+            Cv2.Rectangle(image, new Rect(start, center + distance, end - start, 1), color, -1);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, 1009)]
+    [InlineData(false, 1010)]
+    [InlineData(true, 1009)]
+    [InlineData(true, 1010)]
+    public void HalfTipRemainsLowBondAndCanTriggerBurstOrEnterSkillProbe(bool icon, int center)
+    {
+        using var image = Screen();
+        var color = icon ? Shifted : Pink;
+        if (icon) Icon(image, color);
+        RightTip(image, color, 4, center);
+        var bond = ServantBondDetector.Read(image, false);
+        Assert.Equal(3.125, bond);
+        var run = new Run("a(0.2)");
+        run.Read(25);
+        run.Now = 50;
+        run.Read(bond);
+        run.Now = 100;
+        Assert.Equal(1, run.Read(bond).Decreases);
+        run.Now = 300;
+        var frame = run.Tracker.Observe(run.Now, bond, false, SkillCdState.Cooldown, BurstReadyState.Ready, 10);
+        Assert.True(frame.IsLowBond);
+        run.Combat.Returned();
+        run.Combat.Tick(run.Now, frame);
+        Assert.Contains((Button.Burst, Stroke.Press), run.Keys);
+
+        var ready = new Run("a(0.2)") { Skill = SkillCdState.Ready };
+        ready.Combat.Returned();
+        ready.Combat.Tick(0, ready.Read(bond));
+        Assert.Equal(Phase.Probe, ready.Combat.Current);
+    }
+
+    [Fact]
+    public void TipAndShortBarsGrowContinuouslyIntoNormalMeasurement()
+    {
+        using var image = Screen();
+        using var buffers = new ServantBondDetector.Buffers();
+        Assert.Equal(0d, ServantBondDetector.Read(image, false, buffers));
+        Icon(image, Pink);
+        for (int columns = 3; columns <= 8; columns++)
+        {
+            RightTip(image, Pink, columns);
+            Assert.Equal(6.25 * columns / 8, ServantBondDetector.Read(image, false, buffers));
+        }
+        for (int width = 1; width <= 6; width++)
+        {
+            Bars(image, width, width, Pink);
+            Assert.Equal((width + 10) * 0.625, ServantBondDetector.Read(image, false, buffers));
+        }
+        Bars(image, 37, 37, Pink);
+        Assert.True(ServantBondDetector.IsLow(ServantBondDetector.Read(image, false, buffers)));
+        Bars(image, 38, 38, Pink);
+        Assert.False(ServantBondDetector.IsLow(ServantBondDetector.Read(image, false, buffers)));
+    }
+
+    [Fact]
+    public void RoundedTipAndAnExtraRowAtTheCornerStillGiveTheWholeTip()
+    {
+        using var image = Screen();
+        Icon(image, Pink);
+        // 木桩场景中尖端最右一列受混色影响，顶点三行等宽，交界处上边比下边多一行。
+        int[] edges = [0, 0, 1, 2, 3, 4, 5, 6, 7, 7, 7, 6, 5, 4, 3, 2, 1, 0];
+        for (int y = 0; y < edges.Length; y++)
+        {
+            int width = Math.Min(4, edges[y] + 1);
+            Cv2.Rectangle(image, new Rect(1111 + edges[y] - width, 1000 + y, width, 1), Pink, -1);
+        }
+        Assert.Equal(6.25, ServantBondDetector.Read(image, false));
+    }
+
+    [Fact]
+    public void TipWithoutIconNeedsVisibleHealthAndDefaultColor()
+    {
+        using var image = Screen();
+        RightTip(image, Shifted, 4);
+        Assert.Equal(0d, ServantBondDetector.Read(image, false));
+        RightTip(image, Pink, 4);
+        image.Set(1010, 814, new Vec3b(0, 0, 0));
+        Assert.Null(ServantBondDetector.Read(image, false));
+        Assert.Equal(3.125, ServantBondDetector.Read(image, true));
+    }
+
+    [Fact]
+    public void SolidGlowBesideARealTipCannotImitateShortBars()
+    {
+        using var image = Screen();
+        RightTip(image, Pink, 8);
+        Cv2.Rectangle(image, new Rect(1105, 999, 5, 21), Pink, -1);
+        Assert.Null(ServantBondDetector.Read(image, false));
+    }
+
+    [Fact]
+    public void OneSidedTipOrFlameCannotBeUsedAsLowBond()
+    {
+        using var image = Screen();
+        Icon(image, Pink);
+        RightTip(image, Pink, 8);
+        Cv2.Rectangle(image, new Rect(1110, 1011, 10, 10), Scalar.All(0), -1);
+        Assert.Null(ServantBondDetector.Read(image, false));
+        Cv2.Rectangle(image, new Rect(1110, 998, 10, 23), Scalar.All(0), -1);
+        Cv2.Rectangle(image, new Rect(1114, 1007, 4, 7), Pink, -1);
+        Assert.Null(ServantBondDetector.Read(image, false));
+        Cv2.Rectangle(image, new Rect(1110, 998, 10, 23), Pink, -1);
+        Assert.Null(ServantBondDetector.Read(image, false));
+    }
+
+    [Theory]
+    [InlineData(5, 1)]
+    [InlineData(60, 1)]
+    public void VisibleTipCannotOverrideMismatchedBars(int top, int bottom)
+    {
+        using var image = Screen();
+        RightTip(image, Pink, 8);
+        Bars(image, top, bottom, Pink);
+        Assert.Null(ServantBondDetector.Read(image, false));
+    }
+
     [Fact]
     public void WeaponFromEmptyGivesThreeSeparateGainsOf25()
     {
