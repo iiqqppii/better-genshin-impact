@@ -59,6 +59,11 @@ public partial class ServantSettings : UserControl
         if (DataContext is AutoFightConfig config) config.ServantNormal = ServantScript.Normal;
     }
 
+    private void ResetSecondNormal(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is AutoFightConfig config) config.ServantSecondNormal = ServantScript.SecondNormal;
+    }
+
     private void ResetSearch(object sender, RoutedEventArgs e)
     {
         if (DataContext is AutoFightConfig config) config.ServantSearch = ServantScript.Search;

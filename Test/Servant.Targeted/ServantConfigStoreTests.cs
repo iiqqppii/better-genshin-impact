@@ -41,7 +41,64 @@ public sealed class ServantConfigStoreTests : IDisposable
         Assert.False(original.ServantReuseDetection);
         Assert.Equal(47, original.ServantCollectBelow);
         Assert.Equal("attack(1)", original.ServantNormal);
+        Assert.Equal("attack(1)", original.ServantSecondNormal);
         Assert.Equal(0.6, original.ServantChargeDelay);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("锄地")]
+    public void LegacyFourAttacksSplitOnceAndEachUnitRoundTripsIndependently(string? group)
+    {
+        string first = ServantScript.Normal.Replace("0.13", "0.21");
+        string second = ServantScript.SecondNormal.Replace("0.05", "0.08");
+        string old = first + ",\r\n" + second;
+        _store.Save(_root, JsonSerializer.Serialize(new { servantNormal = old }), group);
+        var config = new AutoFightConfig();
+        _store.Load(_root, config, group);
+        Assert.Equal(first, config.ServantNormal);
+        Assert.Equal(second, config.ServantSecondNormal);
+        var actions = config.CreateServantOptions(Assert.Fail);
+        Assert.Equal(ServantScript.Parse(old), actions.Normal.Concat(actions.SecondNormal));
+
+        // 新设置明确填入了第二套，第一套即使有四段也不能在读档时再次拆开。
+        config.ServantNormal = old;
+        config.ServantSecondNormal = "d(0.7)";
+        _store.Save(_root, _store.Snapshot(config), group);
+        var reloaded = new AutoFightConfig();
+        _store.Load(_root, reloaded, group);
+        Assert.Equal(old, reloaded.ServantNormal);
+        Assert.Equal("d(0.7)", reloaded.ServantSecondNormal);
+        Assert.DoesNotContain("servant", JsonSerializer.Serialize(reloaded, _store.MainOptions), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void LegacyDirectionSpanningBothUnitsKeepsTheKeysPaired()
+    {
+        const string click = "mousedown,wait(0.01),mouseup";
+        string old = $"keydown(w),{click},{click},{click},{click},keyup(w)";
+        var restored = JsonSerializer.Deserialize<AutoFightConfig>(JsonSerializer.Serialize(new { servantNormal = old }), Options)!;
+        Assert.Equal(old, restored.ServantNormal);
+        Assert.Equal(old, restored.ServantSecondNormal);
+        var actions = restored.CreateServantOptions(Assert.Fail);
+        Assert.Equal(actions.Normal, actions.SecondNormal);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void InvalidUnitFallsBackWithoutChangingItsPartner(bool firstInvalid)
+    {
+        var warnings = new List<string>();
+        var config = new AutoFightConfig
+        {
+            ServantNormal = firstInvalid ? "" : "w(0.2),",
+            ServantSecondNormal = firstInvalid ? "d(0.5)," : "keydown(d)"
+        };
+        var options = config.CreateServantOptions(warnings.Add);
+        Assert.Equal(ServantScript.Parse(firstInvalid ? ServantScript.Normal : "w(0.2)"), options.Normal);
+        Assert.Equal(ServantScript.Parse(firstInvalid ? "d(0.5)" : ServantScript.SecondNormal), options.SecondNormal);
+        Assert.Contains(firstInvalid ? "普攻单元一" : "普攻单元二", Assert.Single(warnings));
     }
 
     [Fact]

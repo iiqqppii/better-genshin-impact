@@ -16,7 +16,8 @@ internal static class ServantScript
         $"mousedown,wait(0.01),mouseup,wait(0.3),keydown({d}),wait(0.13),keyup({d}),wait(0.05)"));
 
     public static readonly string Opening = Combo("wsd");
-    public static readonly string Normal = Combo("wsad");
+    public static readonly string Normal = Combo("ws");
+    public static readonly string SecondNormal = Combo("ad");
     public const string Search = "mousedown,wait(0.01),mouseup,wait(0.3)";
     private const string Charge = "mousedown,wait(0.45),mouseup,wait(0.15)";
     public static readonly Step[] Collect = Parse(Charge);
@@ -45,28 +46,28 @@ internal static class ServantScript
 
     public static Step[] ParseSkillCharge(string script) => Parse(script, allowSkill: true);
 
-    // 只切分原脚本，不替换点击、移步或等待。跨越两次普攻仍按住的按键不能从中拆开。
-    public static Step[][] NormalParts(Step[] steps)
+    // 只在读取旧配置时拆分四段脚本。不能独立执行的两段保留为完整脚本。
+    public static (string First, string Second) MigrateNormal(string script)
     {
-        var parts = new List<Step[]>();
-        int start = 0, attacks = 0, held = 0;
-        for (int i = 0; i < steps.Length; i++)
+        if (string.IsNullOrWhiteSpace(script)) return (Normal, SecondNormal);
+        var attacks = Regex.Matches(script, @"\bmousedown\b", RegexOptions.IgnoreCase);
+        if (attacks.Count == 4)
         {
-            var step = steps[i];
-            if (step is { Button: Button.Attack, Stroke: Stroke.Down or Stroke.Press })
+            int split = attacks[2].Index;
+            var first = script[..split].TrimEnd().TrimEnd(',', '，').TrimEnd();
+            var second = script[split..];
+            try
             {
-                if (attacks > 0 && attacks % 2 == 0 && held == 0)
-                {
-                    parts.Add(steps[start..i]);
-                    start = i;
-                }
-                attacks++;
+                Parse(first);
+                Parse(second);
+                return (first, second);
             }
-            if (step.Stroke == Stroke.Down) held++;
-            if (step.Stroke == Stroke.Up) held--;
+            catch (FormatException)
+            {
+                // 如第二次普攻前按下方向键、第三次普攻后才松开。
+            }
         }
-        parts.Add(start == 0 ? steps : steps[start..]);
-        return parts.ToArray();
+        return (script, script);
     }
 
     public static Step[] Parse(string script) => Parse(script, allowSkill: false);
@@ -77,7 +78,7 @@ internal static class ServantScript
         var held = new HashSet<Button>();
         if (allowSkill)
             script = Regex.Replace(script, @"\bkeypress\s*\(\s*e\s*\)", "keypress(e)", RegexOptions.IgnoreCase);
-        foreach (var token in Regex.Split(script.Trim().ToLowerInvariant(), @"[,，\s]+"))
+        foreach (var token in Regex.Split(script.Trim().TrimEnd(',', '，').TrimEnd().ToLowerInvariant(), @"[,，\s]+"))
         {
             if (allowSkill && token == "keypress(e)")
             {
@@ -131,7 +132,7 @@ internal static class ServantScript
 }
 
 /// <summary>配置组与全局使用各自的快照。E 接重击只在连招开始时读取已应用的脚本。</summary>
-internal sealed record ServantOptions(Step[] Opening, Step[] Normal, Step[] Search,
+internal sealed record ServantOptions(Step[] Opening, Step[] Normal, Step[] SecondNormal, Step[] Search,
     bool CollectOpening, int CollectBelow, double CooldownForBurst, int BeforeCheckMs, int TurnDegrees,
     bool CheckActiveAvatar = true, int ChargeDelayMs = 600, int SkipCheckMaxVotes = 0,
     bool ReuseDetection = false, Func<Step[]?>? SkillCharge = null,

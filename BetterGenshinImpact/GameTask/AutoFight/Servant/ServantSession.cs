@@ -46,7 +46,7 @@ internal sealed class ServantSession : IDisposable
         _skipCheckMaxVotes = options.SkipCheckMaxVotes;
         // 外层只能在命令之间检查整场超时。HUD 持续不可读时也必须能退出当前命令。
         _fightDeadline = Environment.TickCount64 + timeoutSeconds * 1000L;
-        _normalHasMovement = options.Normal.Any(s => s.Stroke == Stroke.Down &&
+        _normalHasMovement = options.Normal.Concat(options.SecondNormal).Any(s => s.Stroke == Stroke.Down &&
             s.Button is Button.W or Button.S or Button.A or Button.D);
         _combat = new ServantCombat(options, Send, action => Logger.LogInformation("仆人特化 {Action}", action),
             () => Environment.TickCount64);
@@ -249,7 +249,7 @@ internal sealed class ServantSession : IDisposable
             }
             return;
         }
-        if (_combat.Current == Phase.Normal && stroke == Stroke.Down &&
+        if (_combat.Current is (Phase.Normal or Phase.High or Phase.RetryNormal) && stroke == Stroke.Down &&
             button is Button.W or Button.S or Button.A or Button.D)
         {
             var key = action.ToActionKey();

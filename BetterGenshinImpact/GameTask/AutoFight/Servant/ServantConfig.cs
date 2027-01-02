@@ -34,6 +34,8 @@ public partial class AutoFightConfig : IJsonOnDeserialized
     void IJsonOnDeserialized.OnDeserialized()
     {
         if (_servantProbeSkillCharge == null) ServantProbeSkillCharge = ServantSkillCharge;
+        if (_servantNormal != null && _servantSecondNormal == null)
+            (ServantNormal, ServantSecondNormal) = ServantScript.MigrateNormal(_servantNormal);
     }
 
     [ObservableProperty] private double _servantCooldownForBurst = 5;
@@ -41,7 +43,21 @@ public partial class AutoFightConfig : IJsonOnDeserialized
     [ObservableProperty] private int _servantSkipCheckMaxVotes;
     [ObservableProperty] private int _servantTurnDegrees = 135;
     [ObservableProperty] private string _servantOpening = ServantScript.Opening;
-    [ObservableProperty] private string _servantNormal = ServantScript.Normal;
+    private string? _servantNormal;
+    private string? _servantSecondNormal;
+
+    public string ServantNormal
+    {
+        get => _servantNormal ?? ServantScript.Normal;
+        set => SetProperty(ref _servantNormal, value);
+    }
+
+    public string ServantSecondNormal
+    {
+        get => _servantSecondNormal ?? ServantScript.SecondNormal;
+        set => SetProperty(ref _servantSecondNormal, value);
+    }
+
     [ObservableProperty] private string _servantSearch = ServantScript.Search;
 
     private int ChargeDelayMs => (int)Math.Round(Math.Clamp(ServantChargeDelay, 0, 10) * 1000);
@@ -88,7 +104,8 @@ public partial class AutoFightConfig : IJsonOnDeserialized
 
     internal ServantOptions CreateServantOptions(Action<string> warn) => new(
         ServantScript.Load("开场普攻", ServantOpening, ServantScript.Opening, warn),
-        ServantScript.Load("主循环普攻", ServantNormal, ServantScript.Normal, warn),
+        ServantScript.Load("普攻单元一", ServantNormal, ServantScript.Normal, warn),
+        ServantScript.Load("普攻单元二", ServantSecondNormal, ServantScript.SecondNormal, warn),
         ServantScript.Load("索敌判断", ServantSearch, ServantScript.Search, warn),
         ServantCollectOpening, Math.Clamp(ServantCollectBelow, 1, 200),
         Math.Clamp(ServantCooldownForBurst, 0, 30),

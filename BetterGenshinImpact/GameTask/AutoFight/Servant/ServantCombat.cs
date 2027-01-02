@@ -16,8 +16,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     Func<long>? inputClock = null)
 {
     private readonly ServantSequence _sequence = new(send);
-    private readonly Step[][] _normalParts = ServantScript.NormalParts(options.Normal);
-    private int _normalPart;
+    private bool _mainSecond, _highSecond, _retrySecond;
     private ServantFrame _actionStart = null!; // 进入各脚本时的不可变快照
     private long? _normalSince;
     private long? _unreadableSince;
@@ -69,7 +68,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     public Checkpoint Returned()
     {
         EndNormalRun();
-        _normalPart = 0;
+        _mainSecond = _highSecond = _retrySecond = false;
         _unreadableSince = null;
         _sequence.Stop();
         _started = true;
@@ -94,7 +93,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     private void AfterProbeMiss(long now, ServantFrame frame)
     {
         if (!frame.IsLowBond)
-            Begin(Phase.High, frame, options.Normal);
+            BeginNormal(frame, Phase.High);
         else
         {
             _rounds = _hits = 0;
@@ -103,31 +102,40 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         }
     }
 
-    private void BeginNormal(ServantFrame frame) => Begin(Phase.Normal, frame, _normalParts[_normalPart]);
+    private ref bool NextIsSecond(Phase phase)
+    {
+        switch (phase)
+        {
+            case Phase.Normal: return ref _mainSecond;
+            case Phase.High: return ref _highSecond;
+            case Phase.RetryNormal: return ref _retrySecond;
+            default: throw new ArgumentOutOfRangeException(nameof(phase));
+        }
+    }
 
-    // 每个分段都由原来的脚本执行器完整执行，包括最后的松键和等待。
+    private void BeginNormal(ServantFrame frame, Phase phase = Phase.Normal) =>
+        Begin(phase, frame, NextIsSecond(phase) ? options.SecondNormal : options.Normal);
+
+    private bool CompleteNormal(long now)
+    {
+        // 三个入口独立轮换。真正开始执行时才占用这一套，暂停续接和预备动作不会跳号。
+        if (!_sequence.Started)
+        {
+            ref var second = ref NextIsSecond(Current);
+            second = !second;
+        }
+        return _sequence.Complete(now, inputClock);
+    }
+
+    // 每套脚本结束都做同样的判断。没有其他动作时，同一轮调度直接开始下一套。
     private Checkpoint RunNormal(long now, ServantFrame frame, bool canBurst)
     {
-        if (!_sequence.Complete(now, inputClock)) return Checkpoint.None;
-        _normalPart = (_normalPart + 1) % _normalParts.Length;
-        if (frame.Bond == null)
-        {
-            // 无有效读数时照旧打完整个单元，再交给 TXT 检查。
-            if (_normalPart == 0) return Handoff(Checkpoint.BondUnavailable, Phase.Main);
-        }
-        else
-        {
-            // W、S 结束和 A、D 结束使用同一套检查。check 返回仍可从 A、D 续接。
-            if (_quietDue) return Handoff(Checkpoint.Quiet, Phase.Main);
-            if (TryMainAction(now, frame, canBurst)) return Checkpoint.None;
-            if (_normalPart == 0)
-            {
-                Current = Phase.Main;
-                return Checkpoint.None;
-            }
-        }
+        if (!CompleteNormal(now)) return Checkpoint.None;
+        if (frame.Bond == null) return Handoff(Checkpoint.BondUnavailable, Phase.Main);
+        if (_quietDue) return Handoff(Checkpoint.Quiet, Phase.Main);
+        if (TryMainAction(now, frame, canBurst)) return Checkpoint.None;
         BeginNormal(frame);
-        _sequence.Complete(now, inputClock);
+        CompleteNormal(now);
         return Checkpoint.None;
     }
 
@@ -279,7 +287,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
     private void FinishCharge(ServantFrame f)
     {
         if (Current == Phase.Collect && !CollectionGained(f))
-            Begin(Phase.RetryNormal, f, options.Normal);
+            BeginNormal(f, Phase.RetryNormal);
         else
             Current = Phase.Main;
     }
@@ -319,7 +327,6 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
         var result = Advance(now, frame);
         if (result is Checkpoint.OpeningHit or Checkpoint.TargetFound)
             _bondAtCheck = frame?.Bond;
-        if (Current is not (Phase.Main or Phase.Normal)) _normalPart = 0;
         if (result != Checkpoint.None || Current is not (Phase.Main or Phase.Normal))
             EndNormalRun();
         return result;
@@ -537,7 +544,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
                 break;
             case Phase.High:
                 if (f.Decreases > _actionStart.Decreases) return Handoff(Checkpoint.TargetFound, Phase.Skill);
-                if (_sequence.Complete(now)) return Handoff(Checkpoint.Miss, Phase.Main);
+                if (CompleteNormal(now)) return Handoff(Checkpoint.Miss, Phase.Main);
                 break;
             case Phase.Search:
             case Phase.Move:
@@ -557,7 +564,7 @@ internal sealed class ServantCombat(ServantOptions options, Action<Button, Strok
                 FinishCharge(f);
                 break;
             case Phase.RetryNormal:
-                if (!_sequence.Complete(now)) break;
+                if (!CompleteNormal(now)) break;
                 // 普攻期间读到迟来的增契，或 E 漏放仍就绪，都不需要再补重击。
                 if (CollectionGained(f) || f.Skill == SkillCdState.Ready) Current = Phase.Main;
                 else Begin(Phase.RetryCollect, f, ServantScript.Collect);

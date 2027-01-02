@@ -60,7 +60,7 @@ public class ServantTests
 
         public Fight(bool openingCharge = false, int chargeDelayMs = 0)
         {
-            var options = new ServantOptions(ServantScript.Parse("w(0.1)"), ServantScript.Parse("a(0.2)"),
+            var options = new ServantOptions(ServantScript.Parse("w(0.1)"), ServantScript.Parse("a(0.2)"), ServantScript.Parse("a(0.2)"),
                 ServantScript.Parse(ServantScript.Search), openingCharge, 60, 5, 400, 135, ChargeDelayMs: chargeDelayMs);
             Combat = new(options, (key, stroke) => Sent.Add((key, stroke)), Logs.Add);
         }
@@ -161,20 +161,20 @@ public class ServantTests
             mousedown,wait(0.01),mouseup,wait(0.3),keydown(d),wait(0.13),keyup(d),wait(0.05)
             """;
         var config = new AutoFightConfig();
-        Assert.Equal(ServantScript.Parse(script), config.CreateServantOptions(Assert.Fail).Normal);
-        config.ServantNormal = script;
+        var options = config.CreateServantOptions(Assert.Fail);
+        Assert.Equal(ServantScript.Parse(script), options.Normal.Concat(options.SecondNormal));
         var trace = new List<(long, Button, Stroke)>();
         long now = 0;
-        var combat = new ServantCombat(config.CreateServantOptions(Assert.Fail),
+        var combat = new ServantCombat(options,
             (key, stroke) => trace.Add((now, key, stroke)));
-        for (; now <= 1965; now += 5)
+        for (; now < 3925; now += 5)
         {
             var frame = new ServantFrame(now, 25, 0, 0, false, SkillCdState.Cooldown, BurstReadyState.Unknown);
             Assert.Equal(Checkpoint.None, combat.Tick(now, frame));
         }
         var expected = new List<(long, Button, Stroke)>();
         long start = 5;
-        foreach (var direction in new[] { Button.W, Button.S, Button.A, Button.D })
+        foreach (var direction in new[] { Button.W, Button.S, Button.A, Button.D, Button.W, Button.S, Button.A, Button.D })
         {
             expected.Add((start, Button.Attack, Stroke.Down));
             expected.Add((start + 10, Button.Attack, Stroke.Up));
@@ -195,7 +195,7 @@ public class ServantTests
         f.Tick();
         f.Tick();
         // 第二轮开始前最后一次减契距中点已经超过 1.5 秒，第一轮结束时还未到期。
-        var end = count == 2 ? 2950 : 1960;
+        var end = count == 2 ? 2940 : 1960;
         Checkpoint result = Checkpoint.None;
         for (var elapsed = 5; elapsed <= end; elapsed += 5)
         {
@@ -260,13 +260,99 @@ public class ServantTests
     }
 
     [Fact]
-    public void CustomNormalWithHeldDirectionDoesNotSplitWhileKeyIsDown()
+    public void CustomNormalRunsAsOneUnitEvenIfItHasMoreThanTwoAttacks()
     {
-        var script = ServantScript.Parse("keydown(w),attack(0.8),keyup(w),wait(0.05),attack(0.4)");
-        var parts = ServantScript.NormalParts(script);
-        Assert.Equal(2, parts.Length);
-        Assert.Equal(4, parts[0].Count(step => step is { Button: Button.Attack, Stroke: Stroke.Press }));
-        Assert.Equal(script, parts.SelectMany(part => part));
+        var f = new Fight(new AutoFightConfig
+        {
+            ServantNormal = "keydown(w),attack(0.8),keyup(w),wait(0.05),attack(0.4)",
+            ServantSecondNormal = "d(0.3)"
+        });
+        f.Frame = f.Frame with { Bond = 10, Skill = SkillCdState.Cooldown };
+        f.Tick();
+        f.Tick();
+        f.Frame = f.Frame with { Skill = SkillCdState.Ready };
+        f.Until(Phase.Probe);
+        Assert.Equal(1260, f.Time);
+        Assert.Equal(6, f.Sent.Count(k => k == (Button.Attack, Stroke.Press)));
+        Assert.Equal((Button.W, Stroke.Down), f.Sent[0]);
+        Assert.Equal((Button.W, Stroke.Up), f.Sent[5]);
+        Assert.DoesNotContain((Button.D, Stroke.Down), f.Sent);
+    }
+
+    [Fact]
+    public void MainHighAndRetryEachRotateWithoutAdvancingOtherUnits()
+    {
+        var f = new Fight(new AutoFightConfig
+        {
+            ServantNormal = "w(0.1),s(0.1)",
+            ServantSecondNormal = "a(0.1),d(0.1)",
+            ServantSkillCharge = "keypress(E),mousedown,wait(0.1),mouseup"
+        });
+        f.Combat.Returned();
+        f.Frame = f.Frame with { Bond = 50, Skill = SkillCdState.Cooldown };
+        foreach (var (first, second) in new[] { (Button.W, Button.S), (Button.A, Button.D), (Button.W, Button.S) })
+        {
+            f.Tick(1000);
+            Assert.Equal(Phase.Normal, f.Combat.Current);
+            f.Tick();
+            Assert.Equal((first, Stroke.Down), f.Sent.Last());
+            f.Frame = f.Frame with { Skill = SkillCdState.Ready };
+            f.Tick(100);
+            Assert.Equal((second, Stroke.Down), f.Sent.Last());
+            f.Tick(100);
+            Assert.Equal(Phase.Probe, f.Combat.Current);
+
+            f.Until(Phase.High);
+            f.Tick();
+            Assert.Equal((first, Stroke.Down), f.Sent.Last());
+            f.Frame = f.Frame with { Bond = f.Frame.Bond - 1, Decreases = f.Frame.Decreases + 1 };
+            Assert.Equal(Checkpoint.TargetFound, f.Tick());
+            Assert.Equal((first, Stroke.Up), f.Sent.Last());
+            f.Tick(400);
+            Assert.Equal(Phase.Collect, f.Combat.Current);
+            f.Tick(100);
+            Assert.Equal(Phase.RetryNormal, f.Combat.Current);
+            f.Tick();
+            Assert.Equal((first, Stroke.Down), f.Sent.Last());
+            f.Tick(100);
+            Assert.Equal((second, Stroke.Down), f.Sent.Last());
+            f.Tick(100);
+            Assert.Equal(Phase.Main, f.Combat.Current);
+            f.Frame = f.Frame with { Skill = SkillCdState.Cooldown };
+        }
+    }
+
+    [Fact]
+    public void HighMissChecksAfterOneUnitAndAlternatesOnNextReadySkill()
+    {
+        var f = new Fight(new AutoFightConfig());
+        f.ToProbe(70);
+        foreach (var last in new[] { Button.S, Button.D, Button.S })
+        {
+            f.Until(Phase.High);
+            f.Sent.Clear();
+            Assert.Equal(Checkpoint.Miss, f.Until(Phase.Main));
+            Assert.Equal(2, f.Sent.Count(k => k == (Button.Attack, Stroke.Down)));
+            Assert.Equal((last, Stroke.Up), f.Sent.Last());
+            f.Tick(400);
+            Assert.Equal(Phase.Probe, f.Combat.Current);
+        }
+    }
+
+    [Fact]
+    public void PausingAnActiveUnitDoesNotSkipItsPartner()
+    {
+        var f = new Fight(new AutoFightConfig { ServantNormal = "w(0.1)", ServantSecondNormal = "a(0.2)" });
+        f.Frame = f.Frame with { Bond = 10, Skill = SkillCdState.Cooldown };
+        f.Tick();
+        f.Tick();
+        f.Tick(40);
+        f.Combat.Pause(f.Time);
+        f.Tick(500);
+        f.Tick(60);
+        Assert.Equal((Button.A, Stroke.Down), f.Sent.Last());
+        f.Tick(200);
+        Assert.Equal((Button.W, Stroke.Down), f.Sent.Last());
     }
 
     [Fact]
@@ -319,7 +405,7 @@ public class ServantTests
     [Fact]
     public void AttackMacroChecksLowBondBurstAtSameBoundaryAsReadySkill()
     {
-        var f = new Fight(new AutoFightConfig { ServantNormal = "attack(0.8)" });
+        var f = new Fight(new AutoFightConfig { ServantNormal = "attack(0.4)" });
         f.Frame = f.Frame with { Bond = 10, Skill = SkillCdState.Cooldown, Seconds = 20 };
         f.Tick();
         f.Tick();
@@ -1526,7 +1612,8 @@ public class ServantTests
         var warnings = new List<string>();
         var steps = ServantScript.Load("开场", invalid, ServantScript.Opening, warnings.Add);
         Assert.Equal(1470, steps.Sum(s => s.Duration));
-        Assert.Equal(1960, ServantScript.Parse(ServantScript.Normal).Sum(s => s.Duration));
+        Assert.Equal(980, ServantScript.Parse(ServantScript.Normal).Sum(s => s.Duration));
+        Assert.Equal(980, ServantScript.Parse(ServantScript.SecondNormal).Sum(s => s.Duration));
         Assert.Equal(250, ServantScript.Load("索敌", "attack(0.2)\ns(0.05)", ServantScript.Search, warnings.Add).Sum(s => s.Duration));
         Assert.Single(warnings);
     }

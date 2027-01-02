@@ -131,11 +131,18 @@
                         <ui:TextBlock VerticalAlignment="Center" TextWrapping="Wrap" Text="{i18n:T 开场普攻（每场一次，低契时跳过）}" />
                     </DockPanel>
                     <TextBox Style="{StaticResource ScriptBox}" Text="{Binding ServantOpening, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                    <ui:TextBlock Margin="0,10,0,0" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                  Text="{i18n:T '两套普攻单元按一、二、一、二的顺序循环。主循环、高契试打、补收契前的普攻各自轮换。主循环每套结束时检查技能和收契。'}" />
                     <DockPanel Margin="0,10,0,0">
                         <ui:Button DockPanel.Dock="Right" Content="{i18n:T 恢复默认}" Click="ResetNormal" />
-                        <ui:TextBlock VerticalAlignment="Center" TextWrapping="Wrap" Text="{i18n:T 主循环普攻单元（每两次普攻检查 E 和收契）}" />
+                        <ui:TextBlock VerticalAlignment="Center" TextWrapping="Wrap" Text="{i18n:T 普攻单元一（默认 W、S）}" />
                     </DockPanel>
                     <TextBox Style="{StaticResource ScriptBox}" Text="{Binding ServantNormal, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                    <DockPanel Margin="0,10,0,0">
+                        <ui:Button DockPanel.Dock="Right" Content="{i18n:T 恢复默认}" Click="ResetSecondNormal" />
+                        <ui:TextBlock VerticalAlignment="Center" TextWrapping="Wrap" Text="{i18n:T 普攻单元二（默认 A、D）}" />
+                    </DockPanel>
+                    <TextBox Style="{StaticResource ScriptBox}" Text="{Binding ServantSecondNormal, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                     <DockPanel Margin="0,10,0,0">
                         <ui:Button DockPanel.Dock="Right" Content="{i18n:T 恢复默认}" Click="ResetSearch" />
                         <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 索敌判断单元（自动反向移动并按 X 后执行）}" />

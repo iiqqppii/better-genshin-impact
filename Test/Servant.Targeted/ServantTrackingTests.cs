@@ -14,7 +14,7 @@ public class ServantTrackingTests
         public readonly List<(Button, Stroke)> Keys = [];
         private ServantCombat? _combat;
         public ServantCombat Combat => _combat ??= new(new ServantOptions(
-            ServantScript.Parse("wait(0.1)"), ServantScript.Parse(normal),
+            ServantScript.Parse("wait(0.1)"), ServantScript.Parse(normal), ServantScript.Parse(normal),
             ServantScript.Parse(ServantScript.Search), false, 60, 5, 400, 135),
             (button, stroke) => Keys.Add((button, stroke)));
 
@@ -52,7 +52,7 @@ public class ServantTrackingTests
         Assert.Equal(Phase.Normal, run.Combat.Current);
         Assert.Equal((Button.W, Stroke.Down), Assert.Single(run.Keys));
         Assert.Equal(Checkpoint.None, run.Advance(1000, 80));
-        Assert.Equal((Button.W, Stroke.Up), run.Keys.Last());
+        Assert.Equal(new[] { (Button.W, Stroke.Down), (Button.W, Stroke.Up), (Button.W, Stroke.Down) }, run.Keys);
     }
 
     [Fact]
@@ -82,8 +82,8 @@ public class ServantTrackingTests
         run.Start();
         Assert.Equal(Checkpoint.None, run.Advance(1400));
         Assert.Equal(Checkpoint.None, run.Advance(600, next));
-        Assert.Equal(Phase.Main, run.Combat.Current);
-        Assert.Equal(Checkpoint.Quiet, run.Advance(2020, next));
+        Assert.Equal(Phase.Normal, run.Combat.Current);
+        Assert.Equal(Checkpoint.Quiet, run.Advance(2000, next));
     }
 
     [Fact]
@@ -97,10 +97,10 @@ public class ServantTrackingTests
         Assert.Equal(Checkpoint.None, run.Advance(1490));
         Assert.Equal(Checkpoint.None, run.Advance(10));
         Assert.Equal((Button.A, Stroke.Down), run.Keys.Last());
-        // 7 个 200ms 单元，单元之间各经过 2 次 10ms 调度，第 7 个在 1520ms 结束。
-        Assert.Equal(Checkpoint.Quiet, run.Advance(20));
-        Assert.Equal(1520, run.Now - start);
-        Assert.Equal(7, run.Keys.Count(k => k == (Button.A, Stroke.Up)));
+        // 单元间不插入调度等待，第八个 200ms 单元结束后交接。
+        Assert.Equal(Checkpoint.Quiet, run.Advance(100));
+        Assert.Equal(1600, run.Now - start);
+        Assert.Equal(8, run.Keys.Count(k => k == (Button.A, Stroke.Up)));
     }
 
     [Fact]
@@ -111,7 +111,7 @@ public class ServantTrackingTests
         Assert.Equal(Checkpoint.None, run.Advance(1300));
         Assert.Equal(Checkpoint.None, run.Advance(200, null));
         Assert.Equal(Checkpoint.None, run.Advance(500));
-        Assert.Equal(Phase.Main, run.Combat.Current);
+        Assert.Equal(Phase.Normal, run.Combat.Current);
         Assert.Equal(0, run.Read().Decreases);
     }
 
@@ -229,7 +229,8 @@ public class ServantTrackingTests
         run.Start();
         run.Advance(190);
         run.Advance(10, 76);
-        Assert.Equal(Phase.Main, run.Combat.Current);
+        Assert.Equal(Phase.Normal, run.Combat.Current);
+        Assert.Equal(new[] { (Button.A, Stroke.Down), (Button.A, Stroke.Up), (Button.A, Stroke.Down) }, run.Keys);
         Assert.True(run.Tracker.Confirming);
         run.Advance(10, 76);
         var down = run.Read(76);

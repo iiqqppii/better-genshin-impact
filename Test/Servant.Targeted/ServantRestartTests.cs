@@ -49,8 +49,9 @@ public class ServantRestartTests
             {
                 do { result = Tick(null); } while (now < 6000 && result == Checkpoint.None);
                 Assert.Equal(Checkpoint.BondUnavailable, result);
-                Assert.Equal(7, keys.Count(k => k == (Button.Attack, Stroke.Down)));
-                Assert.Equal(7, keys.Count(k => k == (Button.Attack, Stroke.Up)));
+                // 三次开场普攻加一个两段单元，读不到契量仍需在这套结束时交接。
+                Assert.Equal(5, keys.Count(k => k == (Button.Attack, Stroke.Down)));
+                Assert.Equal(5, keys.Count(k => k == (Button.Attack, Stroke.Up)));
                 Assert.DoesNotContain(keys, k => k.Item1 is Button.Skill or Button.Burst);
                 while (now < 9000 && !keys.Contains((Button.Burst, Stroke.Press))) Tick(20);
                 Assert.Contains((Button.Burst, Stroke.Press), keys);

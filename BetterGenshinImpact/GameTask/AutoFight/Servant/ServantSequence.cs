@@ -12,6 +12,7 @@ internal sealed class ServantSequence(Action<Button, Stroke> send)
     private long _remaining;
     private long? _last;
     private bool _paused;
+    public bool Started => _index > 0;
     public long? AttackStartedAt { get; private set; }
     public int SkillPresses { get; private set; }
     public bool IsSkillCharge { get; private set; }
