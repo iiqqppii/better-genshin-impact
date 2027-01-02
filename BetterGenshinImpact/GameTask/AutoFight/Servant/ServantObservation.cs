@@ -78,7 +78,9 @@ internal sealed class ServantObservation
             ClearBaseline();
         }
         _redSince = red ? _redSince ?? now : null;
-        if (bond is { } value)
+        // 只有图标时立即按 1% 行动。短暂遮挡不能把上次实测值变成一次减契，恢复时也不能凭空触发专武。
+        bool iconOnly = bond == ServantBondDetector.IconOnlyBond;
+        if (bond is { } value && !(iconOnly && _stable > ServantBondDetector.IconOnlyBond))
         {
             // 专武只记未满到满的第一帧，哪怕只涨了 1%。E 收契仍需每一帧的满契时间。
             if (value >= 200)
@@ -110,7 +112,12 @@ internal sealed class ServantObservation
             else _candidate = direction;
 
             // 38px 到 37px 不够一次有效减契，但已跨过低契分界。短暂遮挡时保留最近确认的读数。
-            if (!Confirming) _sampledBond = value;
+            if (!Confirming)
+            {
+                _sampledBond = value;
+                // 零契和图标兜底之间的差值小于防抖阈值。切换读数，不产生增减事件。
+                if (iconOnly || _stable == ServantBondDetector.IconOnlyBond) _stable = value;
+            }
 
             // 保存最近已证实的静止区间终点。即便之后又变化，战斗线程也不会漏掉这次检查。
             if (now - _stableSince >= QuietMs) _quietThrough = now;
@@ -121,8 +128,8 @@ internal sealed class ServantObservation
             _stableSince = null; // 无效帧不证明契量没变。
         }
 
-        return new(now, _stable, _increases, _decreases, now - _redSince >= 100, skill, burst, seconds, facing,
+        return new(now, iconOnly ? bond : _stable, _increases, _decreases, now - _redSince >= 100, skill, burst, seconds, facing,
             PreviousBond: _previous, LastChange: _lastChange, QuietThrough: _quietThrough, SkillsAt: skillsAt,
-            WeaponGainAt: _weaponGainAt, FullBondAt: _fullBondAt, SampledBond: _sampledBond);
+            WeaponGainAt: _weaponGainAt, FullBondAt: _fullBondAt, SampledBond: iconOnly ? bond : _sampledBond);
     }
 }

@@ -13,6 +13,7 @@ internal static class ServantBondDetector
     private const int Stride = Width + TipWidth; // 多取右尖角，横线和左斜边的扫描范围保持不变。
     private const int MinBand = 6;
     private const int LowBondWidth = 37;
+    internal const double IconOnlyBond = 1;
     private static readonly Scalar LowerRgb = new(252, 120, 120);
     private static readonly Scalar UpperRgb = new(255, 160, 160);
     private static readonly int[] RingOffsets = BuildRingOffsets();
@@ -43,13 +44,22 @@ internal static class ServantBondDetector
 
     internal static double? Read(Mat image, bool red, Buffers buffers)
     {
+        var color = IconColor(image, buffers.Icon);
+        var measured = ReadBar(image, red, buffers, color);
+        if (measured > 0) return measured;
+
+        // 横线和尖角都没有可靠读数时，只用十字内部的颜色判定有契，不要求外圈完整。
+        return color != null || HasIconTint(buffers.Icon) ? IconOnlyBond : measured;
+    }
+
+    private static double? ReadBar(Mat image, bool red, Buffers buffers, Vec3b? color)
+    {
         using var crop = new Mat(image, new Rect(Left, 998, Stride, 23));
         var rgb = buffers.Rgb;
         var mask = buffers.Mask;
         Cv2.CvtColor(crop, rgb, ColorConversionCodes.BGR2RGB);
         // 只在 OpenCV 新建的连续输出上取 Span，原始截图可能有行间填充或是 BGRA。
         var pixels = rgb.AsSpan<Vec3b>();
-        var color = IconColor(image, buffers.Icon);
         double? tip = 0;
         if (color is { } c)
         {
@@ -82,8 +92,7 @@ internal static class ServantBondDetector
                 (pixel.Item1 > pixel.Item0 || pixel.Item0 >= 200);
             if (!health) return null;
         }
-        if (tip == 0) tip = MeasureTip(mask.AsSpan<byte>());
-        return tip == 0 && color != null ? null : tip;
+        return tip == 0 ? MeasureTip(mask.AsSpan<byte>()) : tip;
     }
 
     // 右尖角从中间向上下两侧展开。按行找外缘，验证两条约 45° 的斜边，拒绝单边和实心色块。
@@ -284,6 +293,20 @@ internal static class ServantBondDetector
         return offsets;
     }
 
+    private static bool IsIconPink(Vec3b p) =>
+        p.Item0 >= 195 && p.Item1 is >= 80 and <= 185 && p.Item2 is >= 80 and <= 185 &&
+        Math.Abs(p.Item1 - p.Item2) <= 28 && p.Item0 - Math.Max(p.Item1, p.Item2) >= 55;
+
+    // 中心有深色斜杠。取四臂的粉红色，另查两个暗角，排除覆盖整片的火光。
+    private static bool HasIconTint(Mat icon)
+    {
+        var pixels = icon.AsSpan<Vec3b>();
+        const int center = 19 * 39 + 19, dx = 7, dy = 7 * 39;
+        return IsIconPink(pixels[center - dx]) && IsIconPink(pixels[center + dx]) &&
+               IsIconPink(pixels[center - dy]) && IsIconPink(pixels[center + dy]) &&
+               !IsIconPink(pixels[center - dx - dy]) && !IsIconPink(pixels[center + dx + dy]);
+    }
+
     // 右上角禁疗图标。外圈只验证图标是否存在，采色严格限制在半径 11px 的内部。
     private static Vec3b? IconColor(Mat image, Mat icon)
     {
@@ -312,8 +335,7 @@ internal static class ServantBondDetector
         {
             if (x * x + y * y > 121) continue;
             var p = pixels[(19 + y) * 39 + 19 + x];
-            if (p.Item0 < 195 || p.Item1 is < 80 or > 185 || p.Item2 is < 80 or > 185 ||
-                Math.Abs(p.Item1 - p.Item2) > 28 || p.Item0 - Math.Max(p.Item1, p.Item2) < 55) continue;
+            if (!IsIconPink(p)) continue;
             if (Math.Abs(y) <= 3 && x <= -6) left++;
             if (Math.Abs(y) <= 3 && x >= 6) right++;
             if (Math.Abs(x) <= 3 && y <= -6) top++;

@@ -395,19 +395,22 @@ public class ServantTrackingTests
         Assert.Null(ServantBondDetector.Read(image, false));
     }
 
-    [Fact]
-    public void OneSidedTipOrFlameCannotBeUsedAsLowBond()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OneSidedTipOrFlameOnlyFallsBackWithAnIcon(bool icon)
     {
         using var image = Screen();
-        Icon(image, Pink);
+        if (icon) Icon(image, Pink);
+        double? expected = icon ? 1d : null;
         RightTip(image, Pink, 8);
         Cv2.Rectangle(image, new Rect(1110, 1011, 10, 10), Scalar.All(0), -1);
-        Assert.Null(ServantBondDetector.Read(image, false));
+        Assert.Equal(expected, ServantBondDetector.Read(image, false));
         Cv2.Rectangle(image, new Rect(1110, 998, 10, 23), Scalar.All(0), -1);
         Cv2.Rectangle(image, new Rect(1114, 1007, 4, 7), Pink, -1);
-        Assert.Null(ServantBondDetector.Read(image, false));
+        Assert.Equal(expected, ServantBondDetector.Read(image, false));
         Cv2.Rectangle(image, new Rect(1110, 998, 10, 23), Pink, -1);
-        Assert.Null(ServantBondDetector.Read(image, false));
+        Assert.Equal(expected, ServantBondDetector.Read(image, false));
     }
 
     [Theory]
@@ -472,6 +475,8 @@ public class ServantTrackingTests
         Icon(image, Pink);
         FullBar(image, 7);
         Cv2.Rectangle(image, new Rect(803, 1011, 7, 9), Scalar.All(0), -1);
+        Assert.Equal(1d, ServantBondDetector.Read(image, false));
+        Cv2.Rectangle(image, new Rect(1070, 945, 44, 44), Scalar.All(0), -1);
         Assert.Null(ServantBondDetector.Read(image, false));
     }
 
@@ -594,6 +599,8 @@ public class ServantTrackingTests
         Bars(image, 110, 110, Pink);
         Assert.Equal(75d, ServantBondDetector.Read(image, false));
         Cv2.Rectangle(image, new Rect(1000, 1016, 110, 4), Scalar.All(0), -1);
+        Assert.Equal(1d, ServantBondDetector.Read(image, false));
+        Cv2.Rectangle(image, new Rect(1070, 945, 44, 44), Scalar.All(0), -1);
         Assert.Null(ServantBondDetector.Read(image, false));
     }
 
@@ -625,8 +632,10 @@ public class ServantTrackingTests
         // 上线左段变暗，下线左段被遮挡。截取固定颜色时两条看起来都只剩 70 像素。
         Cv2.Rectangle(image, new Rect(1000, 999, 40, 4), Shifted, -1);
         Cv2.Rectangle(image, new Rect(1000, 1016, 40, 4), Scalar.All(0), -1);
-        Assert.Null(ServantBondDetector.Read(image, false));
-        Observe(33);
+        Assert.Equal(1d, ServantBondDetector.Read(image, false));
+        var fallback = Observe(33);
+        Assert.Equal(1d, fallback.Bond);
+        Assert.True(fallback.IsLowBond);
         Assert.Equal(0, Observe(66).Decreases);
 
         Cv2.Rectangle(image, new Rect(1000, 999, 40, 4), Scalar.All(0), -1);
@@ -663,11 +672,71 @@ public class ServantTrackingTests
     }
 
     [Fact]
-    public void SymbolWithMissingBarsIsNotAnEmptyBond()
+    public void SymbolWithMissingBarsImmediatelyEntersLowBondFlow()
     {
         using var image = Screen();
         Icon(image, Pink);
-        Assert.Null(ServantBondDetector.Read(image, false));
+        var run = new Run("a(0.2)") { Skill = SkillCdState.Ready };
+        var frame = run.Read(ServantBondDetector.Read(image, false));
+        Assert.Equal(1d, frame.Bond);
+        Assert.Equal(Checkpoint.None, run.Combat.Tick(0, frame));
+        Assert.Equal(Phase.Probe, run.Combat.Current);
+    }
+
+    [Fact]
+    public void EmblemTintWithoutRingDistinguishesOnePercentFromEmpty()
+    {
+        const int x = 1092;
+        using var image = Screen();
+        using var buffers = new ServantBondDetector.Buffers();
+        var run = new Run("a(0.2)");
+        ServantFrame Sample() => run.Read(ServantBondDetector.Read(image, false, buffers));
+        Assert.Equal(0d, Sample().Bond);
+        Cv2.Rectangle(image, new Rect(x - 3, 957, 6, 20), Shifted, -1);
+        Cv2.Rectangle(image, new Rect(x - 10, 964, 20, 6), Shifted, -1);
+        run.Now = 30;
+        var present = Sample();
+        Assert.Equal(1d, present.Bond);
+        Assert.Equal(0, present.Increases);
+        Cv2.Rectangle(image, new Rect(x - 12, 955, 24, 24), Scalar.All(0), -1);
+        run.Now = 60;
+        var empty = Sample();
+        Assert.Equal(0d, empty.Bond);
+        Assert.Equal(0, empty.Decreases);
+    }
+
+    [Fact]
+    public void RingIsolatedSpotAndSolidGlowDoNotGiveOnePercent()
+    {
+        using var image = Screen();
+        Cv2.Rectangle(image, new Rect(825, 957, 6, 20), Pink, -1);
+        Cv2.Rectangle(image, new Rect(818, 964, 20, 6), Pink, -1);
+        Assert.Equal(0d, ServantBondDetector.Read(image, false));
+        Cv2.Circle(image, new Point(1092, 967), 16, new Scalar(71, 75, 236), 2);
+        Assert.Equal(0d, ServantBondDetector.Read(image, false));
+        Cv2.Circle(image, new Point(1099, 967), 2, Pink, -1);
+        Assert.Equal(0d, ServantBondDetector.Read(image, false));
+        Cv2.Rectangle(image, new Rect(1070, 945, 44, 44), Pink, -1);
+        Assert.Equal(0d, ServantBondDetector.Read(image, false));
+    }
+
+    [Theory]
+    [InlineData(25)]
+    [InlineData(200)]
+    public void BriefIconOnlyFramesDoNotTriggerWeaponWhenTheBarReturns(double bond)
+    {
+        var run = new Run("a(0.2)");
+        run.Read(bond);
+        run.Now = 30;
+        Assert.Equal(1d, run.Read(1).Bond);
+        run.Now = 60;
+        Assert.Equal(1d, run.Read(1).Bond);
+        run.Now = 90;
+        var recovered = run.Read(bond);
+        Assert.Equal(bond, recovered.Bond);
+        Assert.Equal(0, recovered.Decreases);
+        Assert.Equal(0, recovered.Increases);
+        Assert.Null(recovered.WeaponGainAt);
     }
 
     [Theory]
@@ -697,6 +766,8 @@ public class ServantTrackingTests
         Icon(image, Pink);
         Cv2.Rectangle(image, new Rect(1000, 998, 110, 6), Pink, -1);
         Cv2.Rectangle(image, new Rect(1000, 1015, 110, 6), Pink, -1);
+        Assert.Equal(1d, ServantBondDetector.Read(image, false));
+        Cv2.Rectangle(image, new Rect(1070, 945, 44, 44), Scalar.All(0), -1);
         Assert.Null(ServantBondDetector.Read(image, false));
     }
 
